@@ -316,10 +316,209 @@ def create_slicer_actor(
             opacity=opacity,
             interpolation=interpolation,
         )
+        mapper = slicer_actor.GetMapper()
+        if mapper is not None and hasattr(mapper, "SetNumberOfThreads"):
+            mapper.SetNumberOfThreads(1)
         apply_slicer_affine(slicer_actor, affine, radiological=radiological)
         return slicer_actor
     except (RuntimeError, ValueError, AttributeError) as e:
         logger.error(f"Error creating slicer actor: {e}")
+        return None
+
+
+class ResliceSliceActor(vtk.vtkImageSlice):
+    """vtkImageSlice using vtkImageResliceMapper on a shared vtkImageData."""
+
+    def __init__(
+        self,
+        producer: vtk.vtkTrivialProducer,
+        source_array: np.ndarray,
+        *,
+        color_mapper: Optional[vtk.vtkImageMapToColors] = None,
+        value_range: Tuple[float, float] = (0.0, 1.0),
+        opacity: float = 1.0,
+        interpolation: str = "nearest",
+    ) -> None:
+        super().__init__()
+        self._producer = producer
+        self._source_array = source_array
+        self._color_mapper = color_mapper
+        self._clipping_planes: Optional[vtk.vtkPlaneCollection] = None
+        self._slice_plane = vtk.vtkPlane()
+        self._slice_plane.SetOrigin(0.0, 0.0, 0.0)
+        self._slice_plane.SetNormal(0.0, 0.0, 1.0)
+
+        mapper = vtk.vtkImageResliceMapper()
+        source_algo = color_mapper if color_mapper is not None else producer
+        mapper.SetInputConnection(source_algo.GetOutputPort())
+        mapper.SetNumberOfThreads(1)
+        mapper.ResampleToScreenPixelsOn()
+        mapper.AutoAdjustImageQualityOff()
+        mapper.SetImageSampleFactor(1)
+        mapper.SliceAtFocalPointOff()
+        mapper.SliceFacesCameraOff()
+        mapper.BorderOn()
+        mapper.BackgroundOff()
+        mapper.SetSlicePlane(self._slice_plane)
+        self.SetMapper(mapper)
+
+        prop = self.GetProperty()
+        prop.SetOpacity(float(opacity))
+        if color_mapper is None:
+            low, high = float(value_range[0]), float(value_range[1])
+            width = max(high - low, 1e-6)
+            prop.SetColorWindow(width)
+            prop.SetColorLevel((high + low) / 2.0)
+        self.SetInterpolate(interpolation == "linear")
+
+    def GetInput(self) -> vtk.vtkImageData:
+        return self._producer.GetOutputDataObject(0)
+
+    def SetInterpolate(self, linear: bool) -> None:
+        prop = self.GetProperty()
+        if linear:
+            prop.SetInterpolationTypeToLinear()
+        else:
+            prop.SetInterpolationTypeToNearest()
+
+    def GetInterpolate(self) -> bool:
+        return self.GetProperty().GetInterpolationType() != vtk.VTK_NEAREST_INTERPOLATION
+
+    def resliced_array(self) -> np.ndarray:
+        return self._source_array
+
+    def set_slice_plane(
+        self, origin: Tuple[float, float, float], normal: Tuple[float, float, float]
+    ) -> None:
+        self._slice_plane.SetOrigin(float(origin[0]), float(origin[1]), float(origin[2]))
+        self._slice_plane.SetNormal(float(normal[0]), float(normal[1]), float(normal[2]))
+        self._slice_plane.Modified()
+        self.GetMapper().Modified()
+        self.Modified()
+
+    def set_interactive_quality(self, enabled: bool) -> None:
+        """Subsample only during interactive 3D camera motion; full quality at rest."""
+        mapper = self.GetMapper()
+        if enabled:
+            mapper.AutoAdjustImageQualityOn()
+            mapper.SetImageSampleFactor(2)
+        else:
+            mapper.AutoAdjustImageQualityOff()
+            mapper.SetImageSampleFactor(1)
+
+    def set_clipping_bounds(
+        self, ras_min: np.ndarray, ras_max: np.ndarray
+    ) -> None:
+        """Clip background-filled 3D slice planes to the world-RAS AABB."""
+        planes = vtk.vtkPlaneCollection()
+        for axis in range(3):
+            low_normal = [0.0, 0.0, 0.0]
+            low_normal[axis] = 1.0
+            low_plane = vtk.vtkPlane()
+            low_plane.SetOrigin(float(ras_min[0]), float(ras_min[1]), float(ras_min[2]))
+            low_plane.SetNormal(*low_normal)
+            planes.AddItem(low_plane)
+
+            high_normal = [0.0, 0.0, 0.0]
+            high_normal[axis] = -1.0
+            high_plane = vtk.vtkPlane()
+            high_plane.SetOrigin(float(ras_max[0]), float(ras_max[1]), float(ras_max[2]))
+            high_plane.SetNormal(*high_normal)
+            planes.AddItem(high_plane)
+
+        self._clipping_planes = planes
+        mapper = self.GetMapper()
+        mapper.BackgroundOn()
+        mapper.SetClippingPlanes(planes)
+        mapper.Modified()
+
+    def copy(self) -> "ResliceSliceActor":
+        prop = self.GetProperty()
+        width = prop.GetColorWindow()
+        level = prop.GetColorLevel()
+        cloned = ResliceSliceActor(
+            self._producer,
+            self._source_array,
+            color_mapper=self._color_mapper,
+            value_range=(level - width / 2.0, level + width / 2.0),
+            opacity=prop.GetOpacity(),
+            interpolation="linear" if self.GetInterpolate() else "nearest",
+        )
+        return cloned
+
+
+def create_reslice_slicer_actor(
+    data: np.ndarray,
+    affine: np.ndarray,
+    value_range: Tuple[float, float],
+    opacity: float = 1.0,
+    interpolation: str = "nearest",
+    radiological: bool = False,
+    *,
+    rgba_lut: bool = False,
+) -> Optional[ResliceSliceActor]:
+    """Create a world-RAS reslicing actor sharing one native-grid vtkImageData."""
+    from vtk.util.numpy_support import numpy_to_vtk
+
+    try:
+        source_array = data
+        if data.ndim == 4 and data.shape[-1] == 3:
+            from ..image_volume import rgb_display_values
+
+            display_data = rgb_display_values(data)
+            value_range = (0.0, 255.0)
+        else:
+            display_data = data
+
+        vtk_image = vtk.vtkImageData()
+        vtk_image.SetDimensions(
+            int(display_data.shape[0]),
+            int(display_data.shape[1]),
+            int(display_data.shape[2]),
+        )
+        vtk_image.SetSpacing(1.0, 1.0, 1.0)
+        vtk_image.SetOrigin(0.0, 0.0, 0.0)
+
+        swapped = np.ascontiguousarray(np.swapaxes(display_data, 0, 2))
+        if display_data.ndim == 4:
+            flat = swapped.reshape(-1, display_data.shape[-1])
+            vtk_scalars = numpy_to_vtk(flat, deep=False)
+            vtk_scalars.SetNumberOfComponents(int(display_data.shape[-1]))
+        else:
+            vtk_scalars = numpy_to_vtk(swapped.ravel(), deep=False)
+        vtk_image.GetPointData().SetScalars(vtk_scalars)
+
+        producer = vtk.vtkTrivialProducer()
+        producer.SetOutput(vtk_image)
+        producer._scalar_buffer = swapped  # Keep backing array alive for VTK.
+
+        color_mapper = None
+        if rgba_lut:
+            lut = vtk.vtkLookupTable()
+            lut.SetNumberOfTableValues(256)
+            lut.SetTableRange(float(value_range[0]), float(value_range[1]))
+            lut.Build()
+            for idx in range(256):
+                alpha = 0.0 if idx == 0 else 1.0
+                shade = idx / 255.0
+                lut.SetTableValue(idx, shade, shade, shade, alpha)
+            color_mapper = vtk.vtkImageMapToColors()
+            color_mapper.SetInputConnection(producer.GetOutputPort())
+            color_mapper.SetOutputFormatToRGBA()
+            color_mapper.SetLookupTable(lut)
+
+        slicer_actor = ResliceSliceActor(
+            producer,
+            source_array,
+            color_mapper=color_mapper,
+            value_range=value_range,
+            opacity=opacity,
+            interpolation=interpolation,
+        )
+        apply_slicer_affine(slicer_actor, affine, radiological=radiological)
+        return slicer_actor
+    except (RuntimeError, ValueError, AttributeError) as e:
+        logger.error(f"Error creating reslice slicer actor: {e}")
         return None
 
 

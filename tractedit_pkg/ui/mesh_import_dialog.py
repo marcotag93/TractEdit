@@ -34,10 +34,21 @@ class MeshImportDialog(QDialog):
         layout.addWidget(self.requirements_label)
         layout.addWidget(QLabel("Coordinate system"))
         self.coordinate_combo = QComboBox()
+        from_file = "Choose coordinate space…" if metadata["status"] == "missing" else "From file"
         for label, choice in (
-            ("From file", "from_file"), ("RAS (mm)", "RAS"), ("LPS (mm)", "LPS")
+            (from_file, "from_file"), ("RAS (mm)", "RAS"), ("LPS (mm)", "LPS")
         ):
             self.coordinate_combo.addItem(label, choice)
+        if metadata["source"] in ("gifti_surface", "freesurfer_surface"):
+            transform = metadata["applied_affine"]
+            rows = ["  ".join(f"{value:.6g}" for value in transform[i:i + 4])
+                    for i in range(0, 16, 4)]
+            self.requirements_label.setText(
+                "The embedded surface transform has been applied. Confirm that the "
+                "resulting RAS millimetres match the subject and tractogram space.\n\n"
+                + "\n".join(rows)
+            )
+            self.coordinate_combo.setEnabled(False)
         layout.addWidget(self.coordinate_combo)
         self.message_label = QLabel()
         self.message_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -62,13 +73,19 @@ class MeshImportDialog(QDialog):
         try:
             coordinates = self.coordinates
         except MeshCoordinateError as error:
-            self.message_label.setText(str(error))
+            self.message_label.setText(
+                "Choose the coordinate system used by this file."
+                if self._metadata["status"] == "missing" else str(error)
+            )
             valid = False
         else:
             valid = True
             space = coordinates["coordinate_system"]
             if coordinates["coordinate_provenance"]["overrides_metadata"]:
-                declarations = repr(self._metadata["declarations"])
+                declarations = (
+                    ", ".join(self._metadata["declarations"])
+                    or self._metadata["status"]
+                )
                 message = (
                     f"File SPACE metadata {declarations}: "
                     f"explicit {space} takes precedence."

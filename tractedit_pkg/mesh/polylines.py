@@ -10,6 +10,7 @@ from uuid import UUID
 
 import numpy as np
 
+from ..locale_guard import c_numeric_locale
 from ..transactional_io import staged_output
 
 if TYPE_CHECKING:
@@ -307,7 +308,9 @@ def save_polyline(
             writer.SetInputData(data)
             if extension == ".vtk":
                 writer.SetFileTypeToBinary()
-            if writer.Write() != 1 or writer.GetErrorCode():
+            with c_numeric_locale():
+                wrote = writer.Write()
+            if wrote != 1 or writer.GetErrorCode():
                 raise OSError("Could not write polyline")
         elif extension == ".obj":
             with staged.open("w", encoding="utf-8", newline="\n") as stream:

@@ -190,16 +190,19 @@ def prepare_mesh_overlay(
         return MeshOverlayData(output)
     if component != "surface_normals":
         raise ValueError("Expected boundary edges or surface normals")
-    triangles = vtk.vtkTriangleFilter()
-    triangles.SetInputData(private)
-    triangles.PassLinesOff()
-    triangles.PassVertsOff()
-    triangles.AddObserver("ProgressEvent", lambda caller, event: (
-        caller.SetAbortExecute(True) if cancel_check() else None
-    ))
-    triangles.Update()
-    check()
-    geometry = triangles.GetOutput()
+    if not private.GetNumberOfStrips() and private.GetPolys().IsHomogeneous() == 3:
+        geometry = private
+    else:
+        triangles = vtk.vtkTriangleFilter()
+        triangles.SetInputData(private)
+        triangles.PassLinesOff()
+        triangles.PassVertsOff()
+        triangles.AddObserver("ProgressEvent", lambda caller, event: (
+            caller.SetAbortExecute(True) if cancel_check() else None
+        ))
+        triangles.Update()
+        check()
+        geometry = triangles.GetOutput()
     points = vtk_to_numpy(geometry.GetPoints().GetData())
     cells = vtk_to_numpy(geometry.GetPolys().GetConnectivityArray()).reshape(-1, 3)
 

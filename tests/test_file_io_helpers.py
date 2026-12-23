@@ -2,12 +2,14 @@
 """
 Unit tests for tractedit_pkg/file_io/ helper functions.
 
-Tests parsing utilities, AOT-compiled functions, MemoryMappedImage,
+Tests parsing utilities, AOT-compiled functions, AnatomicalImageMetadata,
 and TRX bbox caching (Phase 1 of TRX optimisation plan).
 Avoids GUI components (QThread-based classes) for headless compatibility.
 """
 
 from contextlib import closing
+import gc
+import weakref
 
 import pytest
 import numpy as np
@@ -23,9 +25,8 @@ from tractedit_pkg.file_io import (
     _extract_visible_bboxes,
     _save_trx_native,
     _TRX_BBOX_KEY,
-    MemoryMappedImage,
+    AnatomicalImageMetadata,
     MAX_VOXELS,
-    MMAP_SLICE_CACHE_SIZE,
     _canonicalize_image,
 )
 
@@ -125,88 +126,33 @@ class TestComputeBboxesNumba:
             assert bboxes.shape[1:] == (2, 3)
 
 
-class TestMemoryMappedImage:
-    """Tests for the MemoryMappedImage class."""
+class TestAnatomicalImageMetadata:
+    """Tests for lightweight AnatomicalImageMetadata without proxy retention."""
 
-    def test_shape_property(self, temp_nifti_file):
-        """Verify shape property returns correct dimensions."""
+    def test_from_nifti_captures_metadata_and_releases_image(self, temp_nifti_file):
         img = nib.load(temp_nifti_file)
-        mmap = MemoryMappedImage(img)
+        ref = weakref.ref(img)
+        metadata = AnatomicalImageMetadata.from_nifti(
+            img, source_shape=(32, 32, 32, 4), volume_index=2, rgb=False
+        )
+        del img
+        gc.collect()
 
-        assert mmap.shape == (32, 32, 32)
+        assert ref() is None
+        assert metadata.shape == (32, 32, 32)
+        assert metadata.source_shape == (32, 32, 32, 4)
+        assert metadata.volume_index == 2
+        assert metadata.rgb is False
+        metadata.clear_cache()
 
-    def test_affine_property(self, temp_nifti_file):
-        """Verify affine property returns 4x4 matrix."""
+    def test_defaults_source_shape_to_image_shape(self, temp_nifti_file):
         img = nib.load(temp_nifti_file)
-        mmap = MemoryMappedImage(img)
+        metadata = AnatomicalImageMetadata.from_nifti(img)
 
-        assert mmap.affine.shape == (4, 4)
-        assert np.allclose(mmap.affine, np.eye(4))
-
-    def test_get_slice_axial(self, temp_nifti_file):
-        """Extract axial (z) slice."""
-        img = nib.load(temp_nifti_file)
-        mmap = MemoryMappedImage(img)
-
-        slice_data = mmap.get_slice("z", 16)
-
-        assert slice_data.shape == (32, 32)
-        assert slice_data.dtype == np.float32
-
-    def test_get_slice_coronal(self, temp_nifti_file):
-        """Extract coronal (y) slice."""
-        img = nib.load(temp_nifti_file)
-        mmap = MemoryMappedImage(img)
-
-        slice_data = mmap.get_slice("y", 16)
-
-        assert slice_data.shape == (32, 32)
-        assert slice_data.dtype == np.float32
-
-    def test_get_slice_sagittal(self, temp_nifti_file):
-        """Extract sagittal (x) slice."""
-        img = nib.load(temp_nifti_file)
-        mmap = MemoryMappedImage(img)
-
-        slice_data = mmap.get_slice("x", 16)
-
-        assert slice_data.shape == (32, 32)
-        assert slice_data.dtype == np.float32
-
-    def test_get_slice_index_clamping(self, temp_nifti_file):
-        """Out-of-bounds indices should be clamped."""
-        img = nib.load(temp_nifti_file)
-        mmap = MemoryMappedImage(img)
-
-        # Should clamp to valid range, not raise error
-        slice_high = mmap.get_slice("z", 1000)
-        slice_low = mmap.get_slice("z", -100)
-
-        assert slice_high.shape == (32, 32)
-        assert slice_low.shape == (32, 32)
-
-    def test_get_value_range(self, temp_nifti_file):
-        """Value range should return (min, max) tuple."""
-        img = nib.load(temp_nifti_file)
-        mmap = MemoryMappedImage(img)
-
-        vmin, vmax = mmap.get_value_range()
-
-        assert isinstance(vmin, float)
-        assert isinstance(vmax, float)
-        assert vmin <= vmax
-
-    def test_clear_cache(self, temp_nifti_file):
-        """Cache clearing should not raise errors."""
-        img = nib.load(temp_nifti_file)
-        mmap = MemoryMappedImage(img)
-
-        # Access some slices to populate cache
-        mmap.get_slice("z", 10)
-        mmap.get_slice("z", 15)
-
-        # Clear should not raise
-        mmap.clear_cache()
+        assert metadata.shape == (32, 32, 32)
+        assert metadata.source_shape == (32, 32, 32)
+        assert metadata.volume_index == 0
+        assert metadata.rgb is False
 
 
 class TestAnatomicalAlignment:
@@ -285,11 +231,6 @@ class TestModuleConstants:
         """MAX_VOXELS should be within reasonable range."""
         assert MAX_VOXELS > 1_000_000  # At least 100^3
         assert MAX_VOXELS < 10_000_000_000  # Less than 2150^3
-
-    def test_mmap_cache_size_positive(self):
-        """MMAP_SLICE_CACHE_SIZE should be positive."""
-        assert MMAP_SLICE_CACHE_SIZE > 0
-        assert isinstance(MMAP_SLICE_CACHE_SIZE, int)
 
 
 class TestResampleStreamline:
@@ -941,3 +882,80 @@ def test_file_io_public_all_and_external_exports():
     assert callable(f._resample_batch_numba)
     assert callable(f._compute_bboxes_numba)
     assert callable(f.write_vtk_polydata)
+
+
+def test_packed_sequence_data_handles_unsigned_reordered_offsets():
+    from tractedit_pkg.tractogram_metadata import packed_sequence_data
+
+    seq = nib.streamlines.ArraySequence([
+        np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32),
+        np.array([[2.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=np.float32),
+    ])
+    reordered = seq[[1, 0]]
+    reordered._offsets = reordered._offsets.astype(np.uint64)
+    reordered._lengths = reordered._lengths.astype(np.uint32)
+    packed = packed_sequence_data(reordered)
+    np.testing.assert_array_equal(packed, np.vstack([seq[1], seq[0]]))
+
+
+def test_streamline_loader_reports_struct_error(monkeypatch):
+    import struct
+    import tractedit_pkg.file_io.bundle_gui as bundle_gui
+
+    def raise_struct_error(*args, **kwargs):
+        raise struct.error("truncated header")
+
+    monkeypatch.setattr(bundle_gui, "load_tractogram_sync", raise_struct_error)
+    worker = bundle_gui.StreamlineLoaderThread("broken.trk")
+    errors = []
+    worker.error.connect(errors.append)
+    worker.run()
+    assert errors == ["truncated header"]
+
+
+def test_ascii_vtk_tractogram_save_and_load_under_comma_locale(tmp_path):
+    import locale
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    from tractedit_pkg.file_io.tractogram import (
+        load_tractogram_sync,
+        save_tractogram_sync,
+    )
+
+    previous = locale.setlocale(locale.LC_NUMERIC, None)
+    active = None
+    for candidate in (
+        "it_IT.UTF-8",
+        "it_IT",
+        "de_DE.UTF-8",
+        "fr_FR.UTF-8",
+        "Italian_Italy.1252",
+        "Italian",
+    ):
+        try:
+            chosen = locale.setlocale(locale.LC_NUMERIC, candidate)
+        except locale.Error:
+            continue
+        if locale.localeconv().get("decimal_point") == ",":
+            active = chosen
+            break
+    if active is None:
+        locale.setlocale(locale.LC_NUMERIC, previous)
+        pytest.skip("No comma-decimal LC_NUMERIC locale available on host")
+
+    try:
+        points = np.array(
+            [[-31.25, -12.5, 8.5], [1.25, 2.5, 3.75]], dtype=np.float32
+        )
+        tractogram = nib.streamlines.Tractogram([points], affine_to_rasmm=np.eye(4))
+        out_path = tmp_path / "fractional.vtk"
+        save_tractogram_sync(
+            tractogram, {}, str(out_path), ".vtk", cli_format=True
+        )
+        text = out_path.read_text(encoding="ascii")
+        assert "-31.25" in text and "," not in text
+        loaded = load_tractogram_sync(str(out_path))
+        actual = vtk_to_numpy(loaded.GetPoints().GetData())
+        np.testing.assert_allclose(actual, points, atol=1e-6)
+        assert locale.setlocale(locale.LC_NUMERIC, None) == active
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, previous)

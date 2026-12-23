@@ -156,6 +156,7 @@ class SurfaceMappingManager(QObject):
     def __init__(self, main_window):
         super().__init__(main_window)
         self.mw = main_window
+        self.other_meshes = {}
         self.state = "idle"
         self.message = "Choose mapping parameters."
         self.mesh_id = None
@@ -270,6 +271,36 @@ class SurfaceMappingManager(QObject):
             and self._geometry_matches(request.geometry_key)
         )
 
+    def for_mesh(self, mesh_id):
+        return self if self.mesh_id == mesh_id else self.other_meshes.get(mesh_id)
+
+    def _activate_mesh(self, mesh_id):
+        if self.mesh_id == mesh_id or self.busy or self._exporting:
+            return
+        fields = ("mesh_id", "parameters", "bundle", "presentation", "recipe_ids",
+                  "recipe_display", "_token", "_scope_visibility_version", "stale",
+                  "state", "message")
+        incoming = self.other_meshes.pop(mesh_id, None)
+        if incoming is None:
+            incoming = SurfaceMappingManager(self.mw)
+            incoming.mesh_id = mesh_id
+        for field in fields:
+            previous = getattr(self, field)
+            setattr(self, field, getattr(incoming, field))
+            setattr(incoming, field, previous)
+        incoming.selection_version = self.selection_version
+        if incoming.mesh_id and incoming.parameters is not None:
+            self.other_meshes[incoming.mesh_id] = incoming
+            if incoming.bundle is not None:
+                incoming._timer.start()
+        else:
+            incoming._timer.stop()
+            incoming.deleteLater()
+        if self.bundle is not None:
+            self._timer.start()
+        else:
+            self._timer.stop()
+
     def start(self, mesh_id: str, parameters: SurfaceMappingParameters) -> bool:
         from ..surface_mapping import SurfaceMappingParameters
 
@@ -280,6 +311,7 @@ class SurfaceMappingManager(QObject):
             return False
         if not isinstance(parameters, SurfaceMappingParameters):
             raise TypeError("Expected validated surface mapping parameters")
+        self._activate_mesh(mesh_id)
         saved_ids = (
             self.recipe_ids
             if self.mesh_id == mesh_id and self.parameters is not None
@@ -317,6 +349,7 @@ class SurfaceMappingManager(QObject):
             self.recipe_display = _DEFAULT_DISPLAY.copy()
         self._clear_result()
         self.mesh_id, self.parameters = mesh_id, parameters
+        self.recipe_ids = saved_ids
         self._token = str(uuid4())
         self._scope_visibility_version = self.mw._visibility_version
         self.stale = False
@@ -337,7 +370,9 @@ class SurfaceMappingManager(QObject):
         worker.progress.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(self._on_finished, Qt.ConnectionType.QueuedConnection)
         self._progress_step = 0
-        self._progress_maximum = len(_PROGRESS_PHASES) * len(parameters.modes) + 1
+        self._progress_maximum = (
+            len(_PROGRESS_PHASES) + 3 * (len(parameters.modes) - 1) + 1
+        )
         self.mw.vtk_panel.update_progress_bar(0, self._progress_maximum)
         self._timer.start()
         self.changed.emit()
@@ -398,6 +433,10 @@ class SurfaceMappingManager(QObject):
             )
             self._refresh_tree()
             self.mw.vtk_panel.render_window.Render()
+            if getattr(self.mw, "session_path", None):
+                mark_dirty = getattr(self.mw, "_mark_dirty", None)
+                if callable(mark_dirty):
+                    mark_dirty()
             self.changed.emit()
         except Exception as error:
             if candidate is not None:
@@ -506,6 +545,11 @@ class SurfaceMappingManager(QObject):
             self.changed.emit()
 
     def invalidate(self):
+        for manager in self.other_meshes.values():
+            manager._invalidate_result()
+        self._invalidate_result()
+
+    def _invalidate_result(self):
         if self._worker is None and self.bundle is None and self.recipe_ids is None:
             self.refresh_panel()
             return
@@ -518,21 +562,25 @@ class SurfaceMappingManager(QObject):
         self.changed.emit()
 
     def selection_changed(self):
+        for manager in self.other_meshes.values():
+            manager.selection_changed()
         self.selection_version += 1
         if self.parameters is not None and self.parameters.scope == "selected_visible":
-            self.invalidate()
+            self._invalidate_result()
         else:
             self.changed.emit()
 
     def visibility_changed(self):
         """Accept a filter revision only when it preserves the frozen scope."""
+        for manager in self.other_meshes.values():
+            manager.visibility_changed()
         request = (
             self.bundle.result.request if self.bundle is not None
             else self._worker.request if self._worker is not None else None
         )
         ids = request.streamline_ids if request is not None else self.recipe_ids
         if ids is None:
-            self.invalidate()
+            self._invalidate_result()
             return
         visible = self.mw.visible_indices
         scope = request.parameters.scope if request is not None else self.parameters.scope
@@ -543,7 +591,7 @@ class SurfaceMappingManager(QObject):
         else:
             count = sum(index in visible for index in self.mw.selected_streamline_indices)
         if len(ids) != count or not visible.issuperset(ids):
-            self.invalidate()
+            self._invalidate_result()
             return
         self._scope_visibility_version = self.mw._visibility_version
         self.check_current()
@@ -556,7 +604,7 @@ class SurfaceMappingManager(QObject):
         if getattr(self.mw, "_loader_thread", None) is not None:
             return
         if self.bundle is not None and not self._owns(self.bundle.result.request):
-            self.invalidate()
+            self._invalidate_result()
             self.mw.vtk_panel.render_window.Render()
         elif self._worker is not None and not self._worker.is_cancelled:
             worker = self._worker
@@ -573,7 +621,7 @@ class SurfaceMappingManager(QObject):
                 )
                 or not self._geometry_matches(worker.geometry_key)
             ):
-                self.invalidate()
+                self._invalidate_result()
 
     def _clear_result(self):
         if self.presentation is not None:
@@ -584,9 +632,39 @@ class SurfaceMappingManager(QObject):
             self.bundle = None
 
     def remove(self, mesh_id=None, *, refresh=True):
+        keys = tuple(self.other_meshes) if mesh_id is None else (mesh_id,)
+        removed_other = False
+        for key in keys:
+            manager = self.other_meshes.pop(key, None)
+            if manager is not None:
+                removed_other = True
+                manager.close()
+                manager.deleteLater()
         if self.mesh_id is None and not self.busy and self.bundle is None:
+            if removed_other:
+                if refresh:
+                    self._refresh_tree()
+                    panel = getattr(self.mw, "vtk_panel", None)
+                    if panel is not None and getattr(panel, "render_window", None) is not None:
+                        panel.render_window.Render()
+                    if getattr(self.mw, "session_path", None):
+                        mark_dirty = getattr(self.mw, "_mark_dirty", None)
+                        if callable(mark_dirty):
+                            mark_dirty()
+                self.changed.emit()
             return
         if mesh_id is not None and mesh_id != self.mesh_id:
+            if removed_other:
+                if refresh:
+                    self._refresh_tree()
+                    panel = getattr(self.mw, "vtk_panel", None)
+                    if panel is not None and getattr(panel, "render_window", None) is not None:
+                        panel.render_window.Render()
+                    if getattr(self.mw, "session_path", None):
+                        mark_dirty = getattr(self.mw, "_mark_dirty", None)
+                        if callable(mark_dirty):
+                            mark_dirty()
+                self.changed.emit()
             return
         self.cancel()
         self._clear_result()
@@ -599,6 +677,10 @@ class SurfaceMappingManager(QObject):
             self._timer.stop()
         if refresh:
             self._refresh_tree()
+            if getattr(self.mw, "session_path", None):
+                mark_dirty = getattr(self.mw, "_mark_dirty", None)
+                if callable(mark_dirty):
+                    mark_dirty()
         self.changed.emit()
 
     def stop_for_restore(self):
@@ -638,7 +720,8 @@ class SurfaceMappingManager(QObject):
             setattr(self.presentation, name, bool(enabled))
         self.recipe_display[name] = bool(enabled)
         self.presentation.render()
-        self._refresh_tree()
+        root_mgr = getattr(self.mw, "surface_mapping_manager", self)
+        root_mgr._refresh_tree()
         self.changed.emit()
 
     def set_method_enabled(self, mode: str, enabled: bool) -> bool:
@@ -681,7 +764,8 @@ class SurfaceMappingManager(QObject):
             density_enabled=presentation.density_enabled,
         )
         presentation.render()
-        self._refresh_tree()
+        root_mgr = getattr(self.mw, "surface_mapping_manager", self)
+        root_mgr._refresh_tree()
         self.changed.emit()
 
     def refresh_panel(self) -> None:
@@ -691,6 +775,8 @@ class SurfaceMappingManager(QObject):
     def open_panel(self, mesh_id: str) -> SurfaceMappingPanel | None:
         if not self.panel_available(mesh_id):
             return None
+        if mesh_id in self.other_meshes:
+            self._activate_mesh(mesh_id)
         if self._panel is None:
             from ..ui.surface_mapping_panel import SurfaceMappingPanel
 
@@ -727,6 +813,9 @@ class SurfaceMappingManager(QObject):
             return
         if mesh_id == self.mesh_id:
             self.check_current()
+        owner = self.for_mesh(mesh_id)
+        if owner is not None and owner is not self and not self.busy:
+            self._activate_mesh(mesh_id)
         token = self._token
 
         def run_action(operation):
@@ -748,13 +837,79 @@ class SurfaceMappingManager(QObject):
             if can_remove():
                 self.remove(mesh_id)
 
+        enabled = mesh_id == self.mesh_id and self.result_actions_enabled
         export_action = menu.addAction("Export mapping…")
-        export_action.setEnabled(
-            mesh_id == self.mesh_id and self.result_actions_enabled
-        )
+        export_action.setEnabled(enabled)
         export_action.triggered.connect(lambda: run_action(self.open_export_dialog))
         remove_action = menu.addAction("Remove mapping", remove_mapping)
         remove_action.setEnabled(can_remove())
+        select_action = menu.addAction("Select associated streamlines")
+        select_action.setEnabled(enabled)
+        select_action.triggered.connect(lambda: run_action(self.select_associated))
+        keep_action = menu.addAction("Keep only associated streamlines")
+        keep_action.setEnabled(enabled)
+        keep_action.triggered.connect(lambda: run_action(lambda: self.select_associated(keep_only=True)))
+        map_menu = menu.addMenu("Cortical heatmap")
+        map_menu.setEnabled(enabled and self.presentation.map_actor is not None)
+        active_map = (
+            "off"
+            if not (enabled and self.presentation is not None and self.presentation.map_enabled)
+            else ("density" if self.presentation.density_enabled else "contributions")
+        )
+        for label, choice in (("Off", "off"), ("Contributions", "contributions"),
+                              ("Density", "density")):
+            action = map_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(choice == active_map)
+            action.triggered.connect(
+                lambda checked=False, value=choice: run_action(lambda: self.set_surface_map(value))
+            )
+
+
+    def select_associated(self, faces=None, *, keep_only=False):
+        if not self.result_actions_enabled:
+            return
+        from ..surface_mapping.models import EndpointStatus, IntersectionClass
+
+        ids = set()
+        if faces is not None:
+            faces = np.unique(faces)
+        for bundle in (self.bundle, self.bundle.companion):
+            if bundle is None or not self.presentation.method_enabled(bundle.result.request.parameters.mode):
+                continue
+            if faces is None:
+                ids.update(bundle.associated_ids.tolist())
+                continue
+            result = bundle.result
+            for table, field, value in (
+                (result.endpoints, "status", EndpointStatus.ASSIGNED),
+                (result.intersections, "class", IntersectionClass.CROSSING),
+            ):
+                if table is None:
+                    continue
+                for start in range(0, len(table), 65536):
+                    block = table[start:start + 65536]
+                    positions = np.searchsorted(faces, block["triangle_id"])
+                    hits = (block[field] == value) & (positions < len(faces))
+                    hits[hits] = faces[positions[hits]] == block["triangle_id"][hits]
+                    ids.update(block["streamline_id"][hits].tolist())
+        mw = self.mw
+        ids.intersection_update(mw.visible_indices)
+        if keep_only:
+            removed = mw.visible_indices.difference(ids)
+            if removed:
+                mw.state_manager.save_streamline_deletion_for_undo(removed)
+                mw.manual_visible_indices.difference_update(removed)
+                mw.roi_manager.apply_logic_filters(recalculate_skip=True)
+                mw._update_action_states()
+            return
+        mw._inversion_active = False
+        mw._inversion_keeper_indices.clear()
+        mw.vtk_panel.clear_invert_contour()
+        mw.selected_streamline_indices = ids
+        mw.surface_mapping_manager.selection_changed()
+        mw.vtk_panel.update_highlight()
+        mw._update_action_states()
 
     def export_to(self, prefix, *, scientific=True, figure_options=None, overwrite=False):
         from ..surface_mapping.export import stage_surface_mapping
@@ -854,7 +1009,8 @@ class SurfaceMappingManager(QObject):
             )
         item.setText(0, "Tractography mapping")
         item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
-        current = mesh_id == self.mesh_id and self.current
+        owner = self.for_mesh(mesh_id)
+        current = owner is not None and owner.current
         flags = item.flags() | Qt.ItemFlag.ItemIsEnabled
         if current:
             flags |= Qt.ItemFlag.ItemIsUserCheckable
@@ -864,7 +1020,7 @@ class SurfaceMappingManager(QObject):
         item.setData(
             0, Qt.ItemDataRole.CheckStateRole, (
                 Qt.CheckState.Checked
-                if current and self.presentation.visible
+                if current and owner.presentation.visible
                 else Qt.CheckState.Unchecked
             ) if current else None,
         )
@@ -875,6 +1031,8 @@ class SurfaceMappingManager(QObject):
             self._panel.attach(item)
 
     def _refresh_tree(self):
+        if self is not getattr(self.mw, "surface_mapping_manager", self):
+            return
         manager = getattr(self.mw, "data_panel_manager", None)
         mesh_id = getattr(manager, "inspected_mesh_id", None)
         if mesh_id is None or mesh_id not in self.mw.mesh_layers:

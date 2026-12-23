@@ -15,11 +15,14 @@ import os
 from typing import TYPE_CHECKING, List, Set, Tuple
 
 import numpy as np
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6 import sip
+from PyQt6.QtCore import QItemSelectionModel, Qt, QTimer
 from PyQt6.QtGui import QBrush, QColor, QIcon, QPainter, QPixmap
-from PyQt6.QtWidgets import QStyle, QTreeWidgetItem
+from PyQt6.QtWidgets import QApplication, QLineEdit, QStyle, QTreeWidgetItem
 
 from ...mesh.model import validate_mesh_forest
+from ...trx_groups import groups_for_window
+from ..length_filter import length_filter_label
 from ...utils import format_tuple, iter_tree_items as _tree_items, signals_blocked
 
 if TYPE_CHECKING:
@@ -46,36 +49,19 @@ def _tree_item_key(item):
         key += (("row", tuple(reversed(path))),)
     return key
 
-_PRESERVED_TREE_TYPES = (
-    "mesh",
-    "mesh_component",
-    "mesh_group",
-    "mesh_information",
-    "mesh_polygon",
-    "mesh_polygons",
-    "mesh_polyline",
-    "mesh_polylines",
-    "standalone_polyline",
-    "standalone_polylines",
-    "surface_mapping",
-    "surface_mapping_control",
-    "tractogram_array",
-    "tractogram_information",
-)
-_SELECTED_MESH_TYPES = (
-    "mesh",
-    "mesh_component",
-    "mesh_group",
-    "mesh_information",
-    "mesh_polygon",
-    "mesh_polygons",
-    "mesh_polyline",
-    "mesh_polylines",
-    "standalone_polyline",
-    "standalone_polylines",
-    "tractogram_array",
-    "tractogram_information",
-)
+
+def _selection_key(item):
+    if isinstance(item.data(0, Qt.ItemDataRole.UserRole), dict):
+        return _tree_item_key(item)
+    path = []
+    while item is not None:
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(data, dict):
+            path.append(_tree_item_key(item))
+            break
+        path.append(item.text(0))
+        item = item.parent()
+    return ("path", tuple(reversed(path)))
 
 
 def classify_region_hemisphere(label_name: str) -> str:
@@ -110,6 +96,51 @@ def image_volume_label(mw: "MainWindow") -> str:
     if image.rgb:
         return " | RGB"
     return f" | Volume {image.volume_index + 1}/{image.source_shape[3]}"
+
+
+_IMAGE_ALIGNMENT_OPTIONS = (
+    (
+        True,
+        "World RAS",
+        "Reslice oblique slices along canonical World RAS axes (no voxel resampling).",
+    ),
+    (
+        False,
+        "Native Voxel Grid",
+        "Slice directly along the image's native voxel grid axes.",
+    ),
+)
+
+
+def _format_image_alignment_label(world_ras: bool) -> str:
+    mode = "World RAS" if world_ras else "Native Voxel Grid"
+    return f"Slice alignment · {mode}"
+
+
+def _sync_image_alignment_node(node: QTreeWidgetItem, world_ras: bool) -> None:
+    node.setText(0, _format_image_alignment_label(world_ras))
+    for index in range(node.childCount()):
+        child = node.child(index)
+        data = child.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(data, dict) or data.get("type") != "image_alignment_option":
+            continue
+        opt = bool(data.get("world_ras"))
+        label = "World RAS" if opt else "Native Voxel Grid"
+        is_active = opt == bool(world_ras)
+        child.setText(0, f"{'●' if is_active else '○'} {label}")
+        font = child.font(0)
+        font.setBold(is_active)
+        child.setFont(0, font)
+
+
+def _obliquity_angle_deg(affine: np.ndarray) -> float | None:
+    linear = np.asarray(affine, dtype=np.float64)[:3, :3]
+    norms = np.linalg.norm(linear, axis=0)
+    if not np.all(np.isfinite(norms)) or np.any(norms <= 0.0):
+        return None
+    unit = linear / norms
+    cosines = np.clip(np.abs(unit).max(axis=0), 0.0, 1.0)
+    return float(np.degrees(np.arccos(cosines)).max())
 
 
 class DataPanelTreeMixin:
@@ -158,38 +189,40 @@ class DataPanelTreeMixin:
             return
 
         # Block signals during rebuild to prevent cascading callbacks
+        focused = QApplication.focusWidget()
+        restore_length_focus = (
+            focused
+            if focused is not None
+            and (
+                focused is self.length_filter
+                or self.length_filter.isAncestorOf(focused)
+            )
+            else None
+        )
+        restore_cursor = (
+            restore_length_focus.cursorPosition()
+            if isinstance(restore_length_focus, QLineEdit)
+            else None
+        )
         blocked = mw.data_tree_widget.blockSignals(True)
         updates_enabled = mw.data_tree_widget.updatesEnabled()
+        auto_scroll = mw.data_tree_widget.hasAutoScroll()
         mw.data_tree_widget.setUpdatesEnabled(False)
+        mw.data_tree_widget.setAutoScroll(False)
         try:
-            selected_mesh_data = None
-            current_mesh_key = None
-            mesh_expansion = {}
-            meshes_expanded = None
-            meshes_current = False
-            meshes_selected = False
-            for item in mw.data_tree_widget.selectedItems():
-                data = item.data(0, Qt.ItemDataRole.UserRole)
-                if isinstance(data, dict) and data.get("type") in _SELECTED_MESH_TYPES:
-                    selected_mesh_data = data
-            current = mw.data_tree_widget.currentItem()
-            for item in _tree_items(mw.data_tree_widget):
-                data = item.data(0, Qt.ItemDataRole.UserRole)
-                if isinstance(data, dict) and data.get("type") in _PRESERVED_TREE_TYPES:
-                    key = _tree_item_key(item)
-                    mesh_expansion[key] = (item.isExpanded(), item.isSelected())
-                    if item is current:
-                        current_mesh_key = key
+            tree = mw.data_tree_widget
+            self._restore_search_view()
+            current = tree.currentItem()
+            current_key = _selection_key(current) if current is not None else None
+            selected = {_selection_key(item) for item in tree.selectedItems()}
+            expansion = {
+                _selection_key(item): item.isExpanded() for item in _tree_items(tree)
+                if item.data(0, Qt.ItemDataRole.UserRole) or item.text(0) == "Meshes"
+            }
             scroll = (
-                mw.data_tree_widget.verticalScrollBar().value(),
-                mw.data_tree_widget.horizontalScrollBar().value(),
+                tree.verticalScrollBar().value(),
+                tree.horizontalScrollBar().value(),
             )
-            for i in range(mw.data_tree_widget.topLevelItemCount()):
-                item = mw.data_tree_widget.topLevelItem(i)
-                if item.text(0) == "Meshes":
-                    meshes_expanded = item.isExpanded()
-                    meshes_current = item is current
-                    meshes_selected = item.isSelected()
 
             # Save expansion state before clearing
             expanded_items = set()
@@ -198,6 +231,7 @@ class DataPanelTreeMixin:
                 if item.text(0) != "Meshes":
                     self._collect_expanded_items(item, "", expanded_items)
 
+            self.length_filter.detach()
             mw.data_tree_widget.clear()
             mw._pending_expanded_items = expanded_items
 
@@ -221,32 +255,37 @@ class DataPanelTreeMixin:
                             item, "", mw._pending_expanded_items
                         )
                 mw._pending_expanded_items = set()
-            if current_mesh_key is not None:
-                for item in _tree_items(mw.data_tree_widget):
-                    if _tree_item_key(item) == current_mesh_key:
-                        mw.data_tree_widget.setCurrentItem(item)
-            for i in range(mw.data_tree_widget.topLevelItemCount()):
-                root = mw.data_tree_widget.topLevelItem(i)
-                if root.text(0) != "Meshes":
-                    continue
-                if meshes_current:
-                    mw.data_tree_widget.setCurrentItem(root)
-                root.setSelected(meshes_selected)
-                if meshes_expanded is not None:
-                    root.setExpanded(meshes_expanded)
-            for item in _tree_items(mw.data_tree_widget):
-                data = item.data(0, Qt.ItemDataRole.UserRole)
-                if isinstance(data, dict) and data.get("type") in _PRESERVED_TREE_TYPES:
-                    key = _tree_item_key(item)
-                    if key in mesh_expansion:
-                        item.setSelected(mesh_expansion[key][1])
-                        item.setExpanded(mesh_expansion[key][0])
+            restored_expansion = []
+            for item in _tree_items(tree):
+                key = _selection_key(item)
+                if key == current_key:
+                    tree.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+                if key in selected:
+                    item.setSelected(True)
+                if key in expansion:
+                    restored_expansion.append((item, expansion[key]))
+            for item, is_expanded in restored_expansion:
+                item.setExpanded(is_expanded)
+            self.intersection.setVisible(mw.parcellation_data is not None)
+            self.roi_mode.hide()
+            self.apply_search()
+            self.length_filter.sync()
             mw.data_tree_widget.doItemsLayout()
             mw.data_tree_widget.verticalScrollBar().setValue(scroll[0])
             mw.data_tree_widget.horizontalScrollBar().setValue(scroll[1])
         finally:
+            mw.data_tree_widget.setAutoScroll(auto_scroll)
             mw.data_tree_widget.setUpdatesEnabled(updates_enabled)
             mw.data_tree_widget.blockSignals(blocked)
+
+        if (
+            restore_length_focus is not None
+            and self.length_filter.isVisible()
+            and restore_length_focus.isEnabled()
+        ):
+            restore_length_focus.setFocus()
+            if restore_cursor is not None:
+                restore_length_focus.setCursorPosition(restore_cursor)
 
         # Force visual update to ensure checkbox states are immediately reflected
         if mw.data_tree_widget.viewport():
@@ -254,10 +293,10 @@ class DataPanelTreeMixin:
         if (
             refresh_selection
             or mw.mesh_layers
-            or selected_mesh_data is not None
+            or selected
             or self.inspected_mesh_id is not None
         ):
-            self.on_data_item_selected()
+            self.on_data_item_selected(update_drawing_target=False)
 
     def build_mesh_tree_items(self) -> None:
         """Build surface items using UUID identity, independently of file names."""
@@ -333,22 +372,222 @@ class DataPanelTreeMixin:
         tooltip_text = f"Type: {ext}\nCount: {count}\nDimensions: {dims}"
         bundle_item.setToolTip(0, tooltip_text)
 
+        sampled = getattr(mw, "sampled_scalar_names", ())
         if mw.original_file_extension != ".trx":
             self.tractogram_data.build_information(bundle_item)
+            if sampled:
+                self.tractogram_data.build_sampled_fields(bundle_item, sampled)
+        source_scalars = [name for name in (mw.scalar_data_per_point or {}) if name not in sampled]
         if mw.original_file_extension == ".trx":
             self.tractogram_data.build_tree(bundle_item)
-        elif mw.scalar_data_per_point:
+        elif source_scalars:
             scalars_root = QTreeWidgetItem(bundle_item, ["Scalars"])
             scalars_root.setIcon(0, mw._tree_icon(QStyle.StandardPixmap.SP_DirIcon))
-            for scalar_name in mw.scalar_data_per_point.keys():
+            for scalar_name in source_scalars:
                 scalar_item = QTreeWidgetItem(scalars_root, [scalar_name])
                 if scalar_name == mw.active_scalar_name:
                     font = scalar_item.font(0)
                     font.setBold(True)
                     scalar_item.setFont(0, font)
 
+        length_item = QTreeWidgetItem(bundle_item, [length_filter_label(mw.length_bounds)])
+        length_item.setData(0, Qt.ItemDataRole.UserRole, {"type": "length_filter"})
+        self.length_filter.attach(length_item)
+        if mw.original_file_extension == ".trx" and (
+            groups_for_window(mw) or mw.trx_group_filter
+        ):
+            self.tractogram_data.attach_group_filter(bundle_item)
         bundle_item.setExpanded(True)
         tractogram_header.setExpanded(True)
+
+    def _build_image_information_items(
+        self, parent: QTreeWidgetItem, *, insert_index: int | None = None
+    ) -> QTreeWidgetItem:
+        """Build the collapsible Information sub-tree for the anatomical image."""
+        import nibabel as nib
+        from ...visualization import coordinates
+
+        mw = self.mw
+        data = mw.anatomical_image_data
+        affine = getattr(mw, "anatomical_image_affine", None)
+        mmap_image = getattr(mw, "anatomical_mmap_image", None)
+        ref_grid = getattr(mw, "anatomical_reference_grid", None)
+        panel = getattr(mw, "vtk_panel", None)
+        display = getattr(panel, "slice_manager", None) if panel is not None else None
+
+        info = QTreeWidgetItem(["Information"])
+        if insert_index is None:
+            parent.addChild(info)
+        else:
+            parent.insertChild(insert_index, info)
+
+        shape = data.shape
+        is_rgb = data.ndim == 4 and shape[-1] == 3
+        rows: list[tuple[str, str]] = [
+            (f"Dimensions: {shape[0]} × {shape[1]} × {shape[2]}", ""),
+        ]
+        if mmap_image is not None and len(getattr(mmap_image, "source_shape", ())) == 4:
+            vol_count = mmap_image.source_shape[3]
+            vol_desc = (
+                f"{vol_count} (RGB)"
+                if mmap_image.rgb
+                else f"{vol_count} (active: {mmap_image.volume_index + 1})"
+            )
+            rows.append((f"Volumes: {vol_desc}", ""))
+
+        spatial_unit = "mm"
+        if ref_grid is not None and getattr(ref_grid, "xyzt_units", None):
+            unit = ref_grid.xyzt_units[0]
+            if unit and unit != "unknown":
+                spatial_unit = unit
+
+        if affine is not None:
+            voxel_sizes = nib.affines.voxel_sizes(affine)
+            rows.append(
+                (
+                    f"Voxel size: {voxel_sizes[0]:.2f} × {voxel_sizes[1]:.2f} × "
+                    f"{voxel_sizes[2]:.2f} {spatial_unit}",
+                    f"Voxel size ({spatial_unit}): "
+                    f"{voxel_sizes[0]:.6g} × {voxel_sizes[1]:.6g} × {voxel_sizes[2]:.6g}",
+                )
+            )
+
+        rows.append((f"Data type: {data.dtype} ({'RGB' if is_rgb else 'scalar'})", ""))
+
+        if affine is not None:
+            axcodes = "".join(nib.aff2axcodes(affine))
+            if coordinates.is_axis_aligned_affine(affine):
+                orient_text = f"Orientation: {axcodes} · Axis-aligned"
+                orient_tip = (
+                    "Canonical voxel axes are aligned with scanner World RAS axes."
+                )
+            else:
+                angle = _obliquity_angle_deg(affine)
+                suffix = (
+                    f"Oblique ({angle:.1f}°)"
+                    if angle is not None and angle >= 0.05
+                    else "Oblique"
+                )
+                orient_text = f"Orientation: {axcodes} · {suffix}"
+                orient_tip = (
+                    "Image acquisition grid is oblique relative to World RAS."
+                )
+            rows.append((orient_text, orient_tip))
+
+            lo, hi = coordinates.volume_ras_bounds(shape[:3], affine, half_voxel=False)
+            bounds_text = "; ".join(
+                f"{axis} [{lo[i]:.2f}, {hi[i]:.2f}]" for i, axis in enumerate("XYZ")
+            )
+            bounds_tip = "Volume bounds in World RAS (mm):\n" + "; ".join(
+                f"{axis} [{lo[i]:.17g}, {hi[i]:.17g}]" for i, axis in enumerate("XYZ")
+            )
+            rows.append((f"Bounds RAS (mm): {bounds_text}", bounds_tip))
+
+        if not is_rgb and display is not None:
+            full_range = display.intensity_ranges.get("Min/Max")
+            if full_range is not None:
+                low, high = full_range
+                rows.append(
+                    (
+                        f"Intensity range: {low:.4g} – {high:.4g}",
+                        f"Min: {low:.17g}\nMax: {high:.17g}",
+                    )
+                )
+
+        for text, tooltip in rows:
+            row_item = QTreeWidgetItem(info, [text])
+            if tooltip:
+                row_item.setToolTip(0, tooltip)
+
+        metadata = QTreeWidgetItem(info, ["Header"])
+        header = getattr(ref_grid, "_nifti_header", None) if ref_grid is not None else None
+        header_rows: list[tuple[str, str]] = []
+        if header is not None:
+            xform_labels = getattr(nib.nifti1.xform_codes, "label", {})
+            for key in ("qform_code", "sform_code"):
+                code = int(header[key])
+                code_name = xform_labels.get(code)
+                val_text = f"{code} ({code_name})" if code_name else str(code)
+                header_rows.append((f"{key}: {val_text}", ""))
+            units = header.get_xyzt_units()
+            header_rows.append((f"xyzt_units: {units[0]}, {units[1]}", ""))
+            header_rows.append((f"datatype: {header.get_data_dtype()}", ""))
+            pixdim = np.asarray(header["pixdim"])
+            pixdim_str = np.array2string(pixdim, precision=3, suppress_small=True)
+            header_rows.append((f"pixdim: {pixdim_str}", f"pixdim: {pixdim!r}"))
+            raw_descrip = bytes(header["descrip"]).split(b"\x00", 1)[0]
+            descrip = raw_descrip.decode("utf-8", errors="replace").strip()
+            if descrip:
+                header_rows.append((f"descrip: {descrip}", descrip))
+        if affine is not None:
+            aff_short = np.array2string(affine, precision=3, suppress_small=True)
+            aff_full = np.array2string(affine, threshold=affine.size)
+            header_rows.append((f"affine: {aff_short}", f"affine:\n{aff_full}"))
+        if not header_rows:
+            header_rows.append(("No header metadata available", ""))
+
+        for text, tooltip in header_rows:
+            item = QTreeWidgetItem(metadata, [text])
+            item.setToolTip(0, tooltip or text)
+
+        pending = [(info, ())]
+        while pending:
+            item, path = pending.pop()
+            item.setData(
+                0,
+                Qt.ItemDataRole.UserRole,
+                {"type": "image_information", "row": path},
+            )
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+            pending.extend(
+                (item.child(index), (*path, index))
+                for index in range(item.childCount())
+            )
+        return info
+
+    def _build_image_alignment_items(self, parent: QTreeWidgetItem) -> QTreeWidgetItem:
+        """Build the collapsible Slice alignment selector under the anatomical image."""
+        from ...visualization import coordinates
+
+        mw = self.mw
+        panel = getattr(mw, "vtk_panel", None)
+        display = getattr(panel, "slice_manager", None) if panel is not None else None
+        world_ras = bool(display.world_ras_slices) if display is not None else True
+        affine = getattr(mw, "anatomical_image_affine", None)
+
+        alignment_item = QTreeWidgetItem(
+            parent, [_format_image_alignment_label(world_ras)]
+        )
+        alignment_item.setFlags(
+            alignment_item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable
+        )
+        alignment_item.setData(
+            0, Qt.ItemDataRole.UserRole, {"type": "image_alignment"}
+        )
+        if affine is not None and coordinates.is_axis_aligned_affine(affine):
+            alignment_tip = (
+                "Choose World RAS or Native Voxel Grid slicing.\n"
+                "This volume is axis-aligned, so both modes share the same native grid."
+            )
+        else:
+            alignment_tip = (
+                "Choose World RAS reslicing or Native Voxel Grid slicing.\n"
+                "Click to expand."
+            )
+        alignment_item.setToolTip(0, alignment_tip)
+
+        for opt_world_ras, _label, tip in _IMAGE_ALIGNMENT_OPTIONS:
+            opt_item = QTreeWidgetItem(alignment_item, [""])
+            opt_item.setFlags(opt_item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+            opt_item.setData(
+                0,
+                Qt.ItemDataRole.UserRole,
+                {"type": "image_alignment_option", "world_ras": opt_world_ras},
+            )
+            opt_item.setToolTip(0, tip)
+
+        _sync_image_alignment_node(alignment_item, world_ras)
+        return alignment_item
 
     def _build_image_tree_item(self) -> None:
         """Builds the Anatomical Image section of the data panel tree."""
@@ -374,16 +613,70 @@ class DataPanelTreeMixin:
         image_item.setCheckState(0, image_state)
         image_item.setData(0, Qt.ItemDataRole.UserRole, {"type": "image"})
         shape_str = format_tuple(mw.anatomical_image_data.shape, precision=0)
-        image_item.setToolTip(
-            0,
-            f"Path: {mw.anatomical_image_path}\nShape: {shape_str}"
-            + (
-                "\nRight-click to select a volume or RGB display."
-                if volume_label
-                else ""
-            ),
+        hint = (
+            "\nRight-click for volume, RGB, and display options."
+            if volume_label
+            else "\nRight-click for display options."
         )
+        image_item.setToolTip(
+            0, f"Path: {mw.anatomical_image_path}\nShape: {shape_str}{hint}"
+        )
+        self._build_image_information_items(image_item)
+        self._build_image_alignment_items(image_item)
+        image_item.setExpanded(True)
         image_header.setExpanded(True)
+
+    def _restore_search_view(self) -> None:
+        saved, self._search_view = self._search_view, []
+        for item, expanded in saved:
+            if not sip.isdeleted(item):
+                data = item.data(0, Qt.ItemDataRole.UserRole)
+                hidden = (
+                    isinstance(data, dict)
+                    and data.get("type") == "trx_group_filter"
+                    and not self.mw.trx_group_filter
+                )
+                item.setHidden(hidden)
+                item.setExpanded(expanded)
+
+    def apply_search(self) -> None:
+        tree = self.mw.data_tree_widget
+        query = self.search.text().strip().casefold()
+
+        def visit(item, parent_matches):
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if (
+                isinstance(data, dict)
+                and data.get("type") == "trx_group_filter"
+                and not self.mw.trx_group_filter
+            ):
+                item.setHidden(True)
+                return False
+            matches = parent_matches or query in item.text(0).casefold()
+            if isinstance(data, dict) and data.get("type") == "parcellation_region":
+                matches = matches or query == str(data["label"])
+            child_matches = False
+            self._search_view.append((item, item.isExpanded()))
+            for i in range(item.childCount()):
+                if visit(item.child(i), matches):
+                    child_matches = True
+            item.setHidden(not (matches or child_matches))
+            if child_matches and not matches:
+                item.setExpanded(True)
+            return matches or child_matches
+
+        with signals_blocked(tree):
+            self._restore_search_view()
+            count = tree.topLevelItemCount()
+            found = False
+            if query:
+                for i in range(count):
+                    if visit(tree.topLevelItem(i), False):
+                        found = True
+        self.empty_hint.setText(
+            "No matching data" if count else "Open a file from File or drop it here to begin."
+        )
+        self.empty_hint.setVisible(not count or bool(query and not found))
 
     def _build_roi_tree_items(self) -> None:
         """Builds the ROI Layers section of the data panel tree."""
@@ -405,6 +698,11 @@ class DataPanelTreeMixin:
                     state_str = " [INCLUDE]"
                 elif mw.roi_states[path].get("exclude"):
                     state_str = " [EXCLUDE]"
+                state = mw.roi_states[path]
+                if state.get("or_group"):
+                    state_str += f" [OR {state['or_group']}]"
+                if state.get("endpoints"):
+                    state_str += f" [{state['endpoints'].upper()} END(S)]"
 
             display_text = f"{roi_name}{state_str}"
             roi_item = QTreeWidgetItem(roi_root_item, [display_text])
@@ -457,7 +755,8 @@ class DataPanelTreeMixin:
             0,
             f"Path: {mw.odf_path}\n"
             f"Shape: {shape_str}\n"
-            f"SH Order: {mw.odf_sh_order}",
+            f"SH Order: {mw.odf_sh_order}\n"
+            f"SH Basis: {mw.odf_basis_type}",
         )
 
         # ODF Tunnel View item (checkable for visibility toggle)
@@ -583,13 +882,12 @@ class DataPanelTreeMixin:
         parent_item: QTreeWidgetItem,
         regions: List[Tuple[int, str]],
         main_labels: Set[int],
-        limit: int = 100,
     ) -> None:
         """Adds individual region items to a hemisphere folder."""
         mw = self.mw
         parc_states = mw.parcellation_region_states
 
-        for label, label_name in regions[:limit]:
+        for label, label_name in regions:
             display_name = label_name
             state = parc_states.get(int(label), {})
             if state.get("include"):
@@ -621,13 +919,6 @@ class DataPanelTreeMixin:
                 f"Label ID: {label}\nStatus: {actor_status}\nToggle to show/hide",
             )
 
-        if len(regions) > limit:
-            more_item = QTreeWidgetItem(
-                parent_item,
-                [f"... and {len(regions) - limit} more regions"],
-            )
-            more_item.setDisabled(True)
-
     def _collect_expanded_items(
         self, item: QTreeWidgetItem, path: str, expanded_set: set
     ) -> None:
@@ -656,6 +947,25 @@ class DataPanelTreeMixin:
         for i in range(item.childCount()):
             self._restore_expanded_items(item.child(i), current_path, expanded_set)
 
+    def refresh_image_alignment_items(self) -> None:
+        """Sync Slice alignment tree labels in-place without rebuilding the tree."""
+        mw = self.mw
+        tree = getattr(mw, "data_tree_widget", None)
+        panel = getattr(mw, "vtk_panel", None)
+        display = getattr(panel, "slice_manager", None) if panel is not None else None
+        if tree is None or display is None:
+            return
+        world_ras = bool(display.world_ras_slices)
+        with signals_blocked(tree):
+            for item in _tree_items(tree):
+                metadata = item.data(0, Qt.ItemDataRole.UserRole)
+                if (
+                    isinstance(metadata, dict)
+                    and metadata.get("type") == "image_alignment"
+                ):
+                    _sync_image_alignment_node(item, world_ras)
+                    return
+
     def refresh_image_volume_label(self) -> None:
         """Update the image entry without losing tree selection or expansion."""
         mw = self.mw
@@ -673,6 +983,30 @@ class DataPanelTreeMixin:
                             0,
                             f"Path: {mw.anatomical_image_path}\n"
                             f"Shape: {mw.anatomical_image_data.shape}\n"
-                            "Right-click to select a volume or RGB display.",
+                            "Right-click for volume, RGB, and display options.",
                         )
+                        for sub_idx in range(item.childCount()):
+                            sub = item.child(sub_idx)
+                            sub_meta = sub.data(0, Qt.ItemDataRole.UserRole)
+                            if (
+                                isinstance(sub_meta, dict)
+                                and sub_meta.get("type") == "image_information"
+                                and sub_meta.get("row") == ()
+                            ):
+                                info_expanded = sub.isExpanded()
+                                header_expanded = (
+                                    sub.child(sub.childCount() - 1).isExpanded()
+                                    if sub.childCount() > 0
+                                    else False
+                                )
+                                item.takeChild(sub_idx)
+                                rebuilt = self._build_image_information_items(
+                                    item, insert_index=sub_idx
+                                )
+                                rebuilt.setExpanded(info_expanded)
+                                if rebuilt.childCount() > 0:
+                                    rebuilt.child(rebuilt.childCount() - 1).setExpanded(
+                                        header_expanded
+                                    )
+                                break
                         return

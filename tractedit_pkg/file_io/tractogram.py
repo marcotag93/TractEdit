@@ -3,7 +3,10 @@ import numpy as np
 import nibabel as nib
 import trx.trx_file_memmap as tbx
 import logging
-from ..tractogram_metadata import add_vtk_metadata, ensure_metadata_supported
+from ..tractogram_metadata import (
+    add_vtk_metadata, ensure_metadata_supported, packed_sequence_data,
+)
+from ..locale_guard import c_numeric_locale
 from ..reference_grid import ReferenceGrid
 from ..transactional_io import transactional_save
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Type, Union
@@ -19,6 +22,10 @@ def _save_trx_native(
     visible_indices: set,
     bboxes: Optional[np.ndarray],
     output_path: str,
+    sampled_maps=None,
+    authored_groups=None,
+    deleted_groups=None,
+    reference_grid=None,
 ) -> str:
     """
     Save a TRX file using the native trx-python API.
@@ -62,11 +69,39 @@ def _save_trx_native(
     )
 
     keep_groups = bool(getattr(trx_source, "groups", None))
+    if keep_groups and deleted_groups:
+        keep_groups = not trx_source.groups.keys() <= deleted_groups
     trx_subset = None
     try:
         trx_subset = trx_source.select(
             indices_arr, keep_group=keep_groups, copy_safe=True
         )
+
+        if reference_grid is not None:
+            trx_subset.header.update(reference_grid.trx_reference(
+                int(trx_subset.streamlines._lengths.sum()), len(indices_arr)
+            ))
+
+        if keep_groups:
+            for name in deleted_groups or ():
+                trx_subset.groups.pop(name, None)
+                trx_subset.data_per_group.pop(name, None)
+
+        for name, members in (authored_groups or {}).items():
+            members = np.asarray(members, dtype=np.int64)
+            positions = np.searchsorted(indices_arr, members)
+            within = positions < indices_arr.size
+            positions = positions[within]
+            positions = positions[indices_arr[positions] == members[within]]
+            if positions.size:
+                dtype = np.uint32 if indices_arr.size <= 2**32 else np.uint64
+                trx_subset.groups[name] = positions.astype(dtype)
+
+        if sampled_maps:
+            from .bundle_gui import _subset_array_sequence
+
+            for name, sequence in sampled_maps.items():
+                trx_subset.data_per_vertex[name] = _subset_array_sequence(sequence, indices_arr)
 
         if bboxes is not None:
             try:
@@ -545,60 +580,54 @@ def _create_vtk_polydata_from_tractogram(
 
     poly_data = vtk.vtkPolyData()
     points = vtk.vtkPoints()
-    lines = vtk.vtkCellArray()
 
     # Flatten points
     if hasattr(tractogram.streamlines, "_data"):
         # Fast path if ArraySequence
-        all_points = tractogram.streamlines._data
-        offsets = tractogram.streamlines._offsets
-        lengths = tractogram.streamlines._lengths
+        all_points = packed_sequence_data(tractogram.streamlines)
+        lengths = np.asarray(tractogram.streamlines._lengths, dtype=np.int64)
     else:
         # Slow path
-        all_points = np.concatenate(tractogram.streamlines)
-        lengths = [len(s) for s in tractogram.streamlines]
-        offsets = np.concatenate(([0], np.cumsum(lengths)[:-1]))
+        lengths = np.fromiter(
+            (len(s) for s in tractogram.streamlines),
+            dtype=np.int64,
+            count=len(tractogram.streamlines),
+        )
+        all_points = (
+            np.concatenate(tractogram.streamlines)
+            if len(lengths)
+            else np.empty((0, 3), dtype=np.float32)
+        )
 
     # Set Points
     if float_points:
         all_points = all_points.astype(np.float32, copy=False)
+    all_points = np.ascontiguousarray(all_points)
     vtk_points_array = numpy_support.numpy_to_vtk(all_points, deep=True)
     points.SetData(vtk_points_array)
     poly_data.SetPoints(points)
 
-    # Set Lines (Connectivity)
-    # VTK CellArray needs [n_pts, id0, id1..., n_pts, id0...]; in Numpy for speed
+    # Set Lines using native VTK CSR offsets + connectivity
     n_streamlines = len(lengths)
-    total_points = len(all_points)
+    id_probe = vtk.vtkIdTypeArray()
+    vtk_id_type = id_probe.GetDataType()
+    id_dtype = np.int32 if id_probe.GetDataTypeSize() == 4 else np.int64
 
-    # Size of connectivity array = total_points + n_streamlines (headers)
-    connectivity = np.empty(total_points + n_streamlines, dtype=np.int64)
+    offsets = np.empty(n_streamlines + 1, dtype=id_dtype)
+    offsets[0] = 0
+    if n_streamlines:
+        np.cumsum(lengths, dtype=id_dtype, out=offsets[1:])
+    total_points = int(offsets[-1])
+    connectivity = np.arange(total_points, dtype=id_dtype)
 
-    current_conn_idx = 0
-    current_pt_idx = 0
-
-    # Vectorized approach to build connectivity is complex, using mixed approach:
-    for i in range(n_streamlines):
-        l = lengths[i]
-        connectivity[current_conn_idx] = l
-        # Create range for points
-        connectivity[current_conn_idx + 1 : current_conn_idx + 1 + l] = np.arange(
-            current_pt_idx, current_pt_idx + l
-        )
-
-        current_conn_idx += l + 1
-        current_pt_idx += l
-
-    # Safe legacy approach
-    cell_array = vtk.vtkCellArray()
-    # Handle int64 vs int32 for VTK ID types
-    if vtk.vtkIdTypeArray().GetDataTypeSize() == 4:
-        connectivity = connectivity.astype(np.int32)
-
-    vtk_ids = numpy_support.numpy_to_vtk(
-        connectivity, deep=True, array_type=vtk.vtkIdTypeArray().GetDataType()
+    vtk_offsets = numpy_support.numpy_to_vtk(
+        offsets, deep=True, array_type=vtk_id_type
     )
-    cell_array.SetCells(n_streamlines, vtk_ids)
+    vtk_connectivity = numpy_support.numpy_to_vtk(
+        connectivity, deep=True, array_type=vtk_id_type
+    )
+    cell_array = vtk.vtkCellArray()
+    cell_array.SetData(vtk_offsets, vtk_connectivity)
     poly_data.SetLines(cell_array)
 
     add_vtk_metadata(poly_data, tractogram)
@@ -688,8 +717,8 @@ def save_tractogram_sync(
                 provenance="synthetic:trx-save-fallback",
             )
         streamlines = tractogram.streamlines
-        if hasattr(streamlines, "_data"):
-            nb_vertices = len(streamlines._data)
+        if hasattr(streamlines, "_lengths"):
+            nb_vertices = int(np.asarray(streamlines._lengths, dtype=np.int64).sum())
         else:
             nb_vertices = sum(len(streamline) for streamline in streamlines)
         trx_reference = reference_grid.trx_reference(
@@ -732,10 +761,8 @@ def save_tractogram_sync(
         # Apply affine to coordinates if not identity
         if not np.allclose(tractogram.affine_to_rasmm, np.eye(4)):
             # Nibabel apply_affine is convenient here
-            streamlines_world = list(
-                nib.streamlines.transform_streamlines(
-                    tractogram.streamlines, tractogram.affine_to_rasmm
-                )
+            streamlines_world = nib.streamlines.transform_streamlines(
+                tractogram.streamlines, tractogram.affine_to_rasmm
             )
             # Create a temporary tractogram in RASMM (Identity affine) for saving
             temp_tractogram = nib.streamlines.Tractogram(
@@ -744,7 +771,9 @@ def save_tractogram_sync(
                 data_per_streamline=tractogram.data_per_streamline,
                 affine_to_rasmm=np.eye(4),
             )
-            poly_data = _create_vtk_polydata_from_tractogram(temp_tractogram)
+            poly_data = _create_vtk_polydata_from_tractogram(
+                temp_tractogram, float_points=cli_format
+            )
         else:
             poly_data = _create_vtk_polydata_from_tractogram(tractogram, float_points=cli_format)
 
@@ -785,12 +814,30 @@ def load_tractogram_sync(path, *, on_vtk_progress=None):
 
     reader = vtk.vtkPolyDataReader() if extension == ".vtk" else vtk.vtkXMLPolyDataReader()
     reader.SetFileName(path)
+    errors = []
+    error_observer = reader.AddObserver("ErrorEvent", lambda *_: errors.append(True))
     observer = None
     if on_vtk_progress is not None:
         observer = reader.AddObserver("ProgressEvent", on_vtk_progress)
     try:
-        reader.Update()
-        return reader.GetOutput()
+        with c_numeric_locale():
+            reader.Update()
+        if errors or reader.GetErrorCode():
+            raise ValueError(f"VTK could not read tractogram: {path}")
+        poly_data = reader.GetOutput()
+        if poly_data is None:
+            raise ValueError(f"VTK could not read tractogram: {path}")
+        lines = poly_data.GetLines()
+        if lines is not None and lines.GetNumberOfCells():
+            from vtk.util.numpy_support import vtk_to_numpy
+
+            indices = vtk_to_numpy(lines.GetConnectivityArray())
+            if not lines.IsValid() or (indices.size and (
+                indices.min() < 0 or indices.max() >= poly_data.GetNumberOfPoints()
+            )):
+                raise ValueError(f"Invalid VTK streamline connectivity in {path}")
+        return poly_data
     finally:
+        reader.RemoveObserver(error_observer)
         if observer is not None:
             reader.RemoveObserver(observer)

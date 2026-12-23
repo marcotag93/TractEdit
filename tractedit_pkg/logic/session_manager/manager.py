@@ -5,17 +5,17 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import threading
 import time
 
 from PyQt6.QtCore import QEventLoop, Qt, pyqtSignal
 
 from .. import session_manager
-from ...file_dialogs import choose_input
+from ...file_dialogs import choose_input, remember_input_directory
 from ...render_batch import defer_render, request_render
 from ...session.io import (
     SessionCancelled,
     SessionError,
-    SourceResolutionError,
     checkpoint,
     timestamped_path,
 )
@@ -25,6 +25,51 @@ from ...workers import CancellableWorkerThread, create_progress_dialog, run_moda
 logger = logging.getLogger(__name__)
 SAVE_FILE_FILTER = "TractEdit sessions (*.tractedit-session)"
 OPEN_FILE_FILTER = "TractEdit sessions (*.tractedit-session *.tractedit-session-*)"
+
+_ROLE_LABELS = {
+    "tractogram": "tractogram",
+    "anatomy": "anatomy",
+    "parcellation": "parcellation",
+    "odf": "ODF",
+}
+
+
+def _missing_source_lines(document, missing_sources: dict) -> list[str]:
+    mesh_names = {
+        "mesh:" + record["id"]: record["display_name"]
+        for record in document.get("state", {}).get("mesh_layers", [])
+        if isinstance(record, dict) and "id" in record and "display_name" in record
+    }
+    lines = []
+    for role, info in missing_sources.items():
+        filename = info.get("filename") or Path(info.get("original_path", role)).name
+        if role in _ROLE_LABELS:
+            label = _ROLE_LABELS[role]
+        elif role in mesh_names:
+            display = mesh_names[role]
+            label = "mesh" if display == filename else f"mesh: {display}"
+        elif role.startswith("mesh_mtl:"):
+            label = "material library"
+        elif role.startswith("mesh_image:"):
+            label = "texture image"
+        else:
+            label = role
+        suffix = (
+            " — content has changed (SHA-256 mismatch)"
+            if info.get("reason") == "content has changed (SHA-256 mismatch)"
+            else ""
+        )
+        lines.append(f"- {filename} ({label}){suffix}")
+    return lines
+
+
+def _format_missing_message(lines: list[str], *, partial_loaded: bool) -> str:
+    header = (
+        "Some session files could not be found and were skipped:"
+        if partial_loaded
+        else "Could not restore session because all required source files are missing or changed:"
+    )
+    return header + "\n\n" + "\n".join(lines)
 
 
 class SessionWorker(CancellableWorkerThread):
@@ -39,26 +84,53 @@ class SessionWorker(CancellableWorkerThread):
         self.error = None
         self.loader = None
         self._last_progress = 0.0
+        self._lock = threading.Lock()
+        self._loaders = set()
+        self._thread_local = threading.local()
 
     @property
     def cancelled(self):
         return self.is_cancelled
 
+    def abort_loaders(self):
+        with self._lock:
+            loaders = list(self._loaders)
+            single = self.loader
+        if single is not None and single not in loaders:
+            loaders.append(single)
+        for loader in loaders:
+            loader.cancel()
+
     def cancel(self):
         super().cancel()
-        if self.loader is not None:
-            self.loader.cancel()
+        self.abort_loaders()
 
     def set_loader(self, loader):
-        self.loader = loader
-        if loader is not None and self.cancelled:
+        should_cancel = False
+        with self._lock:
+            previous = getattr(self._thread_local, "loader", None)
+            if loader is None:
+                if previous is not None:
+                    self._loaders.discard(previous)
+                    self._thread_local.loader = None
+                self.loader = next(iter(self._loaders), None)
+            else:
+                if previous is not None and previous is not loader:
+                    self._loaders.discard(previous)
+                self._loaders.add(loader)
+                self._thread_local.loader = loader
+                self.loader = loader
+                should_cancel = self.cancelled
+        if loader is not None and should_cancel:
             loader.cancel()
 
     def report(self, message):
         now = time.monotonic()
-        if now - self._last_progress >= 0.05:
-            self.progress.emit(message)
+        with self._lock:
+            if now - self._last_progress < 0.05:
+                return
             self._last_progress = now
+        self.progress.emit(message)
 
     def run(self):
         try:
@@ -130,7 +202,7 @@ class SessionManager:
                 _release_deferred_trx_owners(mw)
             worker.deleteLater()
 
-    def save(self):
+    def save(self, *, quick: bool = False):
         try:
             if self.mw.mesh_polyline_manager.active:
                 raise SessionError(
@@ -138,21 +210,26 @@ class SessionManager:
                 )
             self._idle()
             base = getattr(self.mw, "session_path", None)
-            suggestion = timestamped_path(base or "session.tractedit-session")
-            chosen, _ = session_manager.QFileDialog.getSaveFileName(
-                self.mw,
-                "Save Session",
-                str(suggestion),
-                SAVE_FILE_FILTER,
-            )
-            if not chosen:
-                return False
-            selected = Path(chosen)
-            destination = (
-                selected
-                if selected.name == suggestion.name and not selected.exists()
-                else timestamped_path(chosen)
-            )
+            overwrite = False
+            if quick and base and Path(base).parent.is_dir():
+                destination = Path(base)
+                overwrite = True
+            else:
+                suggestion = timestamped_path(base or "session.tractedit-session")
+                chosen, _ = session_manager.QFileDialog.getSaveFileName(
+                    self.mw,
+                    "Save Session",
+                    str(suggestion),
+                    SAVE_FILE_FILTER,
+                )
+                if not chosen:
+                    return False
+                selected = Path(chosen)
+                destination = (
+                    selected
+                    if selected.name == suggestion.name and not selected.exists()
+                    else timestamped_path(chosen)
+                )
             state = session_manager.capture_state(self.mw)
             views = session_manager.capture_views(self.mw)
             session_manager.validate_state(state)
@@ -166,16 +243,32 @@ class SessionManager:
                     self.mw, cancelled, worker.report, worker.set_loader
                 )
                 document = {"sources": sources, "state": state, "views": views}
-                session_manager.write_session(
-                    destination, document, cancelled, worker.report
-                )
+                if overwrite:
+                    session_manager.write_session(
+                        destination,
+                        document,
+                        cancelled,
+                        worker.report,
+                        overwrite=True,
+                    )
+                else:
+                    session_manager.write_session(
+                        destination, document, cancelled, worker.report
+                    )
                 return str(destination)
 
             self.mw.session_path = self._run("Saving session...", operation)
             for key, identity in state["roi_ids"].items():
                 self.mw.roi_layers[key]["session_id"] = identity
+            mark_clean = getattr(self.mw, "_mark_clean", None)
+            if callable(mark_clean):
+                mark_clean()
+            add_recent = getattr(self.mw, "_add_recent_file", None)
+            if callable(add_recent):
+                add_recent(self.mw.session_path)
+            verb = "Session quick-saved" if overwrite else "Session saved"
             self.mw.vtk_panel.update_status(
-                f"Session saved: {Path(self.mw.session_path).name}"
+                f"{verb}: {Path(self.mw.session_path).name}"
             )
             return True
         except SessionCancelled:
@@ -188,6 +281,7 @@ class SessionManager:
     def open(self, path=None):
         candidate = None
         scene_dialog = None
+        retire_previous = False
         locked = False
         sources = {}
         try:
@@ -237,51 +331,52 @@ class SessionManager:
                 return False
 
             def operation(worker):
-                current = (
-                    document
-                    if document is not None
-                    else session_manager.read_session(
-                        path, lambda: worker.cancelled, worker.report, verify=False
-                    )
+                current = session_manager.read_session(
+                    path, lambda: worker.cancelled, worker.report, verify=False
                 )
                 session_manager.resolve_session_sources(
-                    current, path, replacements, lambda: worker.cancelled, worker.report
+                    current,
+                    path,
+                    lambda: worker.cancelled,
+                    worker.report,
+                    allow_partial=True,
                 )
-                return session_manager.prepare_session(current, worker)
-
-            document = None
-            replacements = {}
-            while True:
-                try:
-                    document, sources = self._run(
-                        "Opening session...",
-                        operation,
-                        discard_result=lambda result: session_manager.dispose_sources(
-                            result[1]
-                        ),
-                    )
-                    break
-                except SourceResolutionError as error:
-                    document = error.document
-                    for role, reason in error.issues.items():
-                        label = role
-                        if role.startswith("mesh:"):
-                            label = next(
-                                record["display_name"]
-                                for record in document["state"]["mesh_layers"]
-                                if "mesh:" + record["id"] == role
-                            ) + f" ({role})"
-                        replacement, _ = choose_input(
-                            session_manager.QFileDialog.getOpenFileName,
-                            self.mw,
-                            f"Locate {label} source — identical content required\n"
-                            f"{reason}",
-                            str(Path(path).resolve().parent),
-                            "All files (*)",
+                missing = dict(getattr(current, "missing_sources", {}))
+                if missing:
+                    missing_lines = _missing_source_lines(current, missing)
+                    session_manager.prune_missing_sources(current, missing)
+                    current._mesh_validated = False
+                    current._verified_intsets = {}
+                    if not session_manager.has_restorable_content(current):
+                        return (
+                            current,
+                            {},
+                            missing,
+                            _format_missing_message(missing_lines, partial_loaded=False),
                         )
-                        if not replacement:
-                            return False
-                        replacements[role] = replacement
+                    missing_notice = _format_missing_message(
+                        missing_lines, partial_loaded=True
+                    )
+                else:
+                    missing_notice = None
+                current._trusted_for_prepare = True
+                prepared_doc, prepared_sources = session_manager.prepare_session(
+                    current, worker
+                )
+                return prepared_doc, prepared_sources, missing, missing_notice
+
+            document, sources, missing, missing_notice = self._run(
+                "Opening session...",
+                operation,
+                discard_result=lambda result: session_manager.dispose_sources(
+                    result[1]
+                ),
+            )
+            if missing and not session_manager.has_restorable_content(document):
+                session_manager.QMessageBox.critical(
+                    self.mw, "Missing Session Files", missing_notice
+                )
+                return False
             from ...main_window import MainWindow
 
             previous_enabled = self.mw.isEnabled()
@@ -291,6 +386,7 @@ class SessionManager:
             scene_dialog = session_manager.QProgressDialog(
                 "Preparing scene...", "Cancel", 0, 0, self.mw
             )
+            scene_dialog.setWindowTitle("TractEdit")
             scene_dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
             scene_dialog.setAutoClose(False)
             scene_dialog.setAutoReset(False)
@@ -298,9 +394,15 @@ class SessionManager:
             scene_dialog.setEnabled(True)
             scene_dialog.show()
 
+            last_progress = 0.0
+
             def scene_progress(message):
-                scene_dialog.setLabelText(message)
-                session_manager.QApplication.processEvents()
+                nonlocal last_progress
+                now = time.monotonic()
+                if now - last_progress >= 0.05:
+                    scene_dialog.setLabelText(message)
+                    session_manager.QApplication.processEvents()
+                    last_progress = now
 
             candidate = MainWindow()
             candidate._session_busy = True
@@ -311,12 +413,17 @@ class SessionManager:
                     sources,
                     cancelled=scene_dialog.wasCanceled,
                     progress=scene_progress,
+                    restore_post_show=False,
                 )
                 candidate.session_path = str(Path(path).resolve())
                 candidate.show()
                 session_manager.restore_mesh_tree(candidate, document["views"])
                 session_manager.restore_cameras(candidate, document["views"])
-                candidate.vtk_panel.update_status(f"Session restored: {Path(path).name}")
+                candidate.vtk_panel.update_status(
+                    f"Session partially restored ({len(missing)} missing): {Path(path).name}"
+                    if missing
+                    else f"Session restored: {Path(path).name}"
+                )
                 candidate.vtk_panel._render_all()
                 request_render(candidate.vtk_panel, candidate.vtk_panel.render_window)
             checkpoint(scene_dialog.wasCanceled)
@@ -345,9 +452,21 @@ class SessionManager:
                 self.mw._cleanup_vtk()
             except Exception:
                 logger.exception("Could not fully retire the previous session window")
-            self.mw.deleteLater()
-            app._tractedit_session_window.update_notifier.start()
-            app._tractedit_session_window.appimage_integration.start()
+            retire_previous = True
+            restored_window = app._tractedit_session_window
+            remember_input_directory(restored_window.settings, path)
+            mark_clean = getattr(restored_window, "_mark_clean", None)
+            if callable(mark_clean):
+                mark_clean()
+            add_recent = getattr(restored_window, "_add_recent_file", None)
+            if callable(add_recent):
+                add_recent(restored_window.session_path)
+            restored_window.update_notifier.start()
+            restored_window.appimage_integration.start()
+            if missing_notice:
+                session_manager.QMessageBox.critical(
+                    restored_window, "Missing Session Files", missing_notice
+                )
             return True
         except SessionCancelled:
             return False
@@ -373,6 +492,8 @@ class SessionManager:
             try:
                 session_manager.dispose_sources(sources)
             finally:
-                if locked:
+                if retire_previous:
+                    self.mw.deleteLater()
+                elif locked:
                     self.mw._session_busy = False
                     self.mw.setEnabled(previous_enabled)

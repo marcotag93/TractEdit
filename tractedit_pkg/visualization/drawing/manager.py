@@ -25,7 +25,7 @@ from PyQt6.QtCore import Qt
 from ...render_batch import batch_render, request_render
 from ...utils import signals_blocked
 from .. import coordinates
-from .rasterizer import DrawingRasterizerMixin
+from .rasterizer import DrawingRasterizerMixin, _roi_uses_world_reslice
 
 if TYPE_CHECKING:
     from ..vtk_panel import VTKPanel
@@ -90,6 +90,15 @@ class DrawingManager(DrawingRasterizerMixin):
         self.panel.is_sphere_mode = is_sphere
         self.panel.is_rectangle_mode = is_rectangle
 
+        if not enabled and (
+            getattr(self.panel, "is_drawing_active", False)
+            or getattr(self.panel, "preview_line_actor", None) is not None
+            or getattr(self.panel, "drawing_preview_points", None)
+        ):
+            self.panel.is_drawing_active = False
+            self._cleanup_preview()
+            self.panel._render_all()
+
         # Update cursor style for 2D views (visual feedback)
         if enabled:
             cursor = Qt.CursorShape.CrossCursor
@@ -102,6 +111,26 @@ class DrawingManager(DrawingRasterizerMixin):
             self.panel.coronal_vtk_widget.setCursor(cursor)
         if self.panel.sagittal_vtk_widget:
             self.panel.sagittal_vtk_widget.setCursor(cursor)
+
+    def _point_on_slice(self, scene, display_pos, view_type):
+        axis = _PREVIEW_VIEW_AXES[view_type][0]
+        if self.panel.current_slice_indices.get("xyz"[axis]) is None:
+            return None
+        ray = []
+        for depth in (0.0, 1.0):
+            scene.SetDisplayPoint(*display_pos, depth)
+            scene.DisplayToWorld()
+            point = np.asarray(scene.GetWorldPoint())
+            if not np.all(np.isfinite(point)) or point[3] == 0:
+                return None
+            ray.append(point[:3] / point[3])
+
+        _, normal, origin, _ = self._preview_slice_frame(view_type, ray[0])
+        direction = ray[1] - ray[0]
+        denominator = np.dot(direction, normal)
+        if abs(denominator) <= np.finfo(float).eps * np.linalg.norm(direction):
+            return None
+        return ray[0] + direction * (np.dot(origin - ray[0], normal) / denominator)
 
     def handle_draw_on_2d(self, interactor: vtk.vtkRenderWindowInteractor) -> None:
         """
@@ -137,9 +166,9 @@ class DrawingManager(DrawingRasterizerMixin):
 
             # Get click position and pick world coordinates
             display_pos = interactor.GetEventPosition()
-            picker = vtk.vtkWorldPointPicker()
-            picker.Pick(display_pos[0], display_pos[1], 0, active_scene)
-            world_pos = np.array(picker.GetPickPosition())
+            world_pos = self._point_on_slice(active_scene, display_pos, view_type)
+            if world_pos is None:
+                return
 
             # Ensure ROI actors exist
             if roi_name not in self.panel.roi_slice_actors:
@@ -356,6 +385,20 @@ class DrawingManager(DrawingRasterizerMixin):
             elif is_rectangle:
                 polydata = self._create_rectangle_preview()
             else:
+                preview = self.panel.preview_line_actor
+                if preview is not None and scene.HasViewProp(preview):
+                    line = getattr(preview, "_freehand_polydata", None)
+                    if line is not None and line.GetNumberOfPoints() == len(
+                        self.panel.drawing_preview_points
+                    ) - 1:
+                        index = line.GetPoints().InsertNextPoint(
+                            self.panel.drawing_preview_points[-1]
+                        )
+                        line.GetLines().InsertNextCell(2, (index - 1, index))
+                        line.GetPoints().Modified()
+                        line.GetLines().Modified()
+                        scene.GetRenderWindow().Render()
+                        return
                 polydata = self._create_line_preview()
 
             # Remove old preview from ALL scenes
@@ -369,6 +412,9 @@ class DrawingManager(DrawingRasterizerMixin):
 
             self.panel.preview_line_actor = vtk.vtkActor()
             self.panel.preview_line_actor.SetMapper(mapper)
+
+            if not (is_sphere or is_rectangle):
+                self.panel.preview_line_actor._freehand_polydata = polydata
 
             # Style: Yellow, thick, always on top
             prop = self.panel.preview_line_actor.GetProperty()
@@ -396,11 +442,29 @@ class DrawingManager(DrawingRasterizerMixin):
         view_type = getattr(self.panel, "current_drawing_view_type", "axial")
         return self._circle_preview_polydata(center, radius, view_type)
 
+    def _is_reslice_active(self) -> bool:
+        slice_mgr = getattr(self.panel, "slice_manager", None)
+        return bool(slice_mgr is not None and slice_mgr.is_reslice_active())
+
     def _preview_slice_frame(
         self, view_type: str, reference_point: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
         """Return the displayed voxel grid, camera direction and active plane."""
         axis, sign, up, radiological = _PREVIEW_VIEW_AXES[view_type]
+        if self._is_reslice_active():
+            displayed_affine = (
+                np.diag([-1.0, 1.0, 1.0, 1.0]) if radiological else np.eye(4)
+            )
+            direction, _ = coordinates.camera_frame_from_affine(
+                np.eye(4), axis, sign, up, radiological=radiological
+            )
+            plane_point = self.panel.slice_manager.slice_plane_origin(
+                radiological=radiological
+            )
+            if plane_point is None:
+                plane_point = np.asarray(reference_point, dtype=float)
+            return displayed_affine, direction, plane_point, axis
+
         affine = np.asarray(self.panel.main_window.anatomical_image_affine, dtype=float)
         displayed_affine = affine.copy()
         if radiological:
@@ -468,6 +532,8 @@ class DrawingManager(DrawingRasterizerMixin):
                 if not isinstance(circle, vtk.vtkRegularPolygonSource):
                     circle = vtk.vtkRegularPolygonSource()
                     mapper.SetInputConnection(circle.GetOutputPort())
+                    if hasattr(preview, "_freehand_polydata"):
+                        del preview._freehand_polydata
                 self._set_preview_circle(circle, center, radius, view_type)
                 preview.GetProperty().SetLineWidth(3)
                 scene.GetRenderWindow().Render()
@@ -506,14 +572,19 @@ class DrawingManager(DrawingRasterizerMixin):
         p2 = self.panel.drawing_preview_points[1]
         view_type = getattr(self.panel, "current_drawing_view_type", "")
 
-        displayed_affine, direction, _, axis = self._preview_slice_frame(view_type, p1)
+        displayed_affine, direction, plane_point, axis = self._preview_slice_frame(
+            view_type, p1
+        )
         inverse = np.linalg.inv(displayed_affine)
         first = (inverse @ np.append(p1, 1.0))[:3]
         second = (inverse @ np.append(p2, 1.0))[:3]
-        slice_indices = getattr(self.panel, "current_slice_indices", {})
-        plane_index = slice_indices.get("xyz"[axis]) if slice_indices else None
-        if plane_index is None:
-            plane_index = first[axis]
+        if self._is_reslice_active():
+            plane_index = float((inverse @ np.append(plane_point, 1.0))[axis])
+        else:
+            slice_indices = getattr(self.panel, "current_slice_indices", {})
+            plane_index = slice_indices.get("xyz"[axis]) if slice_indices else None
+            if plane_index is None:
+                plane_index = first[axis]
         in_plane_axes = [index for index in range(3) if index != axis]
 
         points = vtk.vtkPoints()
@@ -598,8 +669,34 @@ class DrawingManager(DrawingRasterizerMixin):
             is_rectangle = getattr(self.panel, "is_rectangle_mode", False)
             changed = False
             state_manager = getattr(self.panel.main_window, "state_manager", None)
+            bounds = None
+            if (
+                state_manager is not None
+                and not (is_sphere or is_rectangle)
+                and np.all(np.isfinite(vox_points_float))
+            ):
+                brush = max(1, getattr(self.panel.main_window, "draw_brush_size", 1))
+                if _roi_uses_world_reslice(self.panel, roi_name):
+                    steps = coordinates.world_ras_step_sizes(roi_affine)
+                    vox_scale = float(
+                        np.max(np.linalg.norm(roi_inv_affine[:3, :3] * steps[None, :], axis=1))
+                    )
+                    pad = int(np.ceil((brush / 2.0) * vox_scale)) + 1
+                    lower = np.floor(vox_points_float.min(axis=0)) - pad
+                    upper = np.ceil(vox_points_float.max(axis=0)) + pad + 1
+                else:
+                    padding = np.ones(3, dtype=int)
+                    normal = {"axial": 2, "coronal": 1, "sagittal": 0}.get(view_type)
+                    if normal is not None:
+                        padding[normal] = 0
+                    lower = np.floor(vox_points_float.min(axis=0)) - padding * ((brush - 1) // 2)
+                    upper = np.ceil(vox_points_float.max(axis=0)) + padding * (brush // 2) + 1
+                bounds = tuple(
+                    slice(int(start), int(stop))
+                    for start, stop in zip(np.clip(lower, 0, shape), np.clip(upper, 0, shape))
+                )
             history = (
-                state_manager.roi_modification(roi_name)
+                state_manager.roi_modification(roi_name, bounds)
                 if state_manager is not None
                 else nullcontext()
             )
@@ -618,7 +715,7 @@ class DrawingManager(DrawingRasterizerMixin):
                     )
                     is_eraser = getattr(self.panel, "is_eraser_mode", False)
                     changed_stroke = self._rasterize_freehand(
-                        roi_data, vox_points_float, shape, view_type
+                        roi_data, vox_points_float, shape, view_type, roi_name=roi_name
                     )
                     changed_fill = False
                     if auto_fill and not is_eraser:
@@ -659,7 +756,7 @@ class DrawingManager(DrawingRasterizerMixin):
     ) -> None:
         """Force ROI-streamline intersection update after rasterization."""
         points = self.panel.drawing_preview_points
-        if len(points) < 2:
+        if (is_sphere or is_rectangle) and len(points) < 2:
             return
 
         mw = self.panel.main_window
@@ -689,6 +786,13 @@ class DrawingManager(DrawingRasterizerMixin):
                 roi_mgr.update_rectangle_roi_intersection(roi_name)
             elif hasattr(mw, "update_rectangle_roi_intersection"):
                 mw.update_rectangle_roi_intersection(roi_name)
+        elif roi_mgr is not None:
+            mw.roi_intersection_cache.pop(roi_name, None)
+            state = mw.roi_states.get(roi_name, {})
+            if any(state.get(mode) for mode in ("select", "include", "exclude")):
+                roi_mgr.compute_roi_intersection(roi_name)
+                roi_mgr.update_roi_visual_selection()
+                roi_mgr.apply_logic_filters()
 
     def _cleanup_preview(self) -> None:
         """Clean up preview actor and reset state."""

@@ -30,7 +30,6 @@ from ...session.io import (
     checked_fingerprint,
     source_stamp,
     resolve_session_sources,
-    SourceResolutionError,
     read_session,
     timestamped_path,
     write_session,
@@ -42,7 +41,9 @@ from ...session.state import (
     associate_sources,
     capture_state,
     dispose_sources,
+    has_restorable_content,
     load_source,
+    prune_missing_sources,
     validate_state,
 )
 from ...session.mesh import (

@@ -5,10 +5,12 @@ if TYPE_CHECKING:
 
 import hashlib
 import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from ..data_contracts import MeshLoadResult
+from ..locale_guard import c_numeric_locale
 from ..mesh.model import (
     mesh_metadata_from_ply_comments,
     mesh_metadata_from_vtp,
@@ -18,6 +20,9 @@ from .validation import MeshLoadError, _check_cancel
 from .ply import _DEFAULT_CHECK_PLY_FILE
 from .obj import _DEFAULT_CHECK_OBJ_FILE
 from .. import mesh_io
+
+
+_PLY_READER_LOCK = threading.Lock()
 
 
 def _create_reader(extension: str) -> "vtkPolyDataAlgorithm":
@@ -59,8 +64,9 @@ def load_mesh(
     if not source.is_file():
         raise MeshLoadError(f"Mesh path is not a regular file: {source}")
     extension = source.suffix.lower()
-    if extension not in (".ply", ".vtp", ".obj"):
-        raise MeshLoadError("Surface format must be .ply, .vtp or .obj")
+    cortical = extension in (".pial", ".white") or source.name.lower().endswith(".surf.gii")
+    if not cortical and extension not in (".ply", ".vtp", ".obj"):
+        raise MeshLoadError("Surface format must be .ply, .vtp, .obj, .pial, .white or .surf.gii")
     from ..session.io import source_stamp
 
     stamp = source_stamp(source)
@@ -121,7 +127,11 @@ def load_mesh(
             result["path"] = str(source)
             result["verified_geometry_sha256"] = source_digest.hexdigest()
     _check_cancel(cancel_check)
-    if extension != ".obj" or cancel_check is None:
+    if cortical:
+        from .cortical import read_cortical_surface
+
+        result = read_cortical_surface(source, cancel_check)
+    elif extension != ".obj" or cancel_check is None:
         result = mesh_io._read_mesh(
             source, obj_face_count, cancel_check,
             **({"progress": progress} if progress is not None else {}),
@@ -182,7 +192,12 @@ def _read_mesh(
         _check_cancel(cancel_check)
         try:
             # Algorithm.Update() discards this status; events may be disabled.
-            pipeline_status = reader.GetExecutive().Update()
+            with c_numeric_locale():
+                if extension == ".ply":
+                    with _PLY_READER_LOCK:
+                        pipeline_status = reader.GetExecutive().Update()
+                else:
+                    pipeline_status = reader.GetExecutive().Update()
         except (RuntimeError, OSError, ValueError) as error:
             raise MeshLoadError(f"VTK could not read surface: {error}") from error
         _check_cancel(cancel_check)

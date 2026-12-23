@@ -198,6 +198,7 @@ def capture_figure(panel, presentation, options: FigureOptions):
         ),
         "methods": [bundle.result.request.parameters.mode for bundle in bundles],
         "context_streamline_stride": getattr(panel.main_window, "render_stride", 1),
+        "context_streamline_skip_percent": getattr(panel.main_window, "render_skip_percent", 0),
         "mesh_overlay_detail": "full",
         "scalar_map_detail": "complete",
         "backend": {
@@ -213,6 +214,12 @@ def capture_figure(panel, presentation, options: FigureOptions):
             timer.stop()
         panel._is_interacting = False
         panel._set_mesh_interaction_preview(False)
+        mesh_scene = getattr(panel, "mesh_scene_manager", None)
+        if (
+            mesh_scene is not None
+            and getattr(panel, "_mesh_render_settings", None) is not None
+        ):
+            mesh_scene._set_peeling_quality()
         window.SetDesiredUpdateRate(0.001)
         for renderer in renderers:
             if renderer is not scene:
@@ -221,6 +228,9 @@ def capture_figure(panel, presentation, options: FigureOptions):
         scene.SetBackground(0, 0, 0)
         scene.SetGradientBackground(False)
         scene.SetBackgroundAlpha(1.0)
+        hover = getattr(getattr(panel, "main_window", None), "scene_hover_controller", None)
+        if hover is not None:
+            hover._hide_tooltip()
         if options.scene == "mapping_only":
             for prop in props:
                 prop.SetVisibility(False)
@@ -247,6 +257,9 @@ def capture_figure(panel, presentation, options: FigureOptions):
                 prop = getattr(panel, name, None)
                 if prop is not None:
                     prop.SetVisibility(False)
+            if hover is not None:
+                for act in hover.highlight_actors():
+                    act.SetVisibility(False)
         if legend is not None:
             legend.GetTitleTextProperty().SetColor(1, 1, 1)
             legend.GetLabelTextProperty().SetColor(1, 1, 1)
@@ -393,6 +406,12 @@ def capture_figure(panel, presentation, options: FigureOptions):
             window.AddRenderer(renderer)
         window.SetDesiredUpdateRate(update_rate)
         panel._is_interacting = interacting
+        mesh_scene = getattr(panel, "mesh_scene_manager", None)
+        if (
+            mesh_scene is not None
+            and getattr(panel, "_mesh_render_settings", None) is not None
+        ):
+            mesh_scene._set_peeling_quality()
         if legend_colors is not None:
             legend.GetTitleTextProperty().SetColor(legend_colors[0])
             legend.GetLabelTextProperty().SetColor(legend_colors[1])

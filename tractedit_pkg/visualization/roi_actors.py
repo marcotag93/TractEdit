@@ -20,6 +20,9 @@ import numpy as np
 import vtk
 from vtk.util import numpy_support
 
+from . import coordinates
+from .actors import ResliceSliceActor
+
 if TYPE_CHECKING:
     from .vtk_panel import VTKPanel
 
@@ -80,12 +83,6 @@ class ROISceneManager:
         actor_set = panel.roi_slice_actors.get(key)
         if not actor_set or data.ndim != 3:
             return False
-        data_min = np.min(data)
-        data_max = np.max(data)
-        if not np.isfinite([data_min, data_max]).all():
-            return False
-        if data_min < 0 or data_max > 1:
-            return False
 
         pipelines = []
         for actor_key in _ROI_SLICE_ACTOR_KEYS:
@@ -105,7 +102,7 @@ class ROISceneManager:
                 return False
             pipelines.append((top_algorithm, source_image))
 
-        volume = np.ascontiguousarray(np.swapaxes(data, 0, 2))
+        volume = np.greater(np.swapaxes(data, 0, 2), 0, order="C").view(np.uint8)
         vtk_array = numpy_support.numpy_to_vtk(volume.ravel(), deep=False)
 
         unique_sources = {}
@@ -147,10 +144,15 @@ class ROISceneManager:
         panel = self.panel
         if key in panel.roi_slice_actors:
             for act in panel.roi_slice_actors[key].values():
-                if act:
+                if isinstance(act, (vtk.vtkActor, vtk.vtkImageSlice)):
                     act.GetProperty().SetOpacity(value)
 
             panel._render_all()
+
+    @staticmethod
+    def _set_slice_visibility(actor, in_bounds, visible):
+        actor._roi_in_bounds = in_bounds
+        actor.SetVisibility(bool(in_bounds and visible))
 
     def update_slice_extents(
         self, slice_moved: Dict[str, bool], new_x: int, new_y: int, new_z: int
@@ -170,6 +172,7 @@ class ROISceneManager:
             ("z", 2, "axial", np.array([c_x, c_y, new_z, 1.0])),
         )
 
+        visibility_changes = set()
         for key, actor_dict in panel.roi_slice_actors.items():
             roi_info = panel.main_window.roi_layers.get(key)
             if not roi_info or "T_main_to_roi" not in roi_info:
@@ -189,7 +192,9 @@ class ROISceneManager:
                         continue
                     roi_vox_c = T_main_to_roi.dot(plane_center)
                     low, high = roi_exts[axis_idx]
-                    new_roi_idx = max(low, min(int(round(roi_vox_c[axis_idx])), high))
+                    coord = roi_vox_c[axis_idx]
+                    in_bounds = low - 0.5 <= coord <= high + 0.5
+                    new_roi_idx = max(low, min(int(round(coord)), high))
                     extent = [
                         roi_exts[0][0], roi_exts[0][1],
                         roi_exts[1][0], roi_exts[1][1],
@@ -199,10 +204,66 @@ class ROISceneManager:
                     extent[2 * axis_idx + 1] = new_roi_idx
                     for suffix in ("3d", "2d"):
                         act = actor_dict.get(f"{view_name}_{suffix}")
-                        if act:
-                            act.display_extent(*extent)
+                        if act and not isinstance(act, ResliceSliceActor):
+                            visible = panel.main_window.roi_visibility.get(key, True)
+                            if suffix == "2d" and act.GetVisibility() != (in_bounds and visible):
+                                visibility_changes.add(view_name)
+                            self._set_slice_visibility(act, in_bounds, visible)
+                            if in_bounds:
+                                act.display_extent(*extent)
             except (RuntimeError, ValueError, KeyError) as e:
                 logger.error(f"Error updating ROI layer {key} slice: {e}")
+        for view_name in visibility_changes:
+            stack = getattr(panel, "_slice_stacks_2d", {}).get(view_name)
+            if stack is not None:
+                panel._update_stack_active_layer(stack)
+
+    def update_reslice_planes(
+        self, ras_point: np.ndarray, slice_moved: Dict[str, bool]
+    ) -> None:
+        """Synchronize world-RAS ROI reslice actors with the active RAS point."""
+        panel = self.panel
+        if not panel.main_window or not panel.roi_slice_actors:
+            return
+        slice_mgr = getattr(panel, "slice_manager", None)
+        if slice_mgr is None:
+            return
+
+        plane_specs = (
+            ("x", 0, "sagittal", False),
+            ("y", 1, "coronal", True),
+            ("z", 2, "axial", True),
+        )
+        visibility_changes = set()
+        for key, actor_dict in panel.roi_slice_actors.items():
+            roi_info = panel.main_window.roi_layers.get(key)
+            if not roi_info or "affine" not in roi_info:
+                continue
+            roi_min, roi_max = coordinates.volume_ras_bounds(
+                roi_info["data"].shape, roi_info["affine"], half_voxel=True
+            )
+            visible = panel.main_window.roi_visibility.get(key, True)
+            for axis_name, axis_idx, view_name, radiological in plane_specs:
+                if not slice_moved.get(axis_name, False):
+                    continue
+                in_bounds = bool(
+                    roi_min[axis_idx] <= ras_point[axis_idx] <= roi_max[axis_idx]
+                )
+                for suffix, is_rad in (("3d", False), ("2d", radiological)):
+                    act = actor_dict.get(f"{view_name}_{suffix}")
+                    if not isinstance(act, ResliceSliceActor):
+                        continue
+                    if suffix == "2d" and act.GetVisibility() != (in_bounds and visible):
+                        visibility_changes.add(view_name)
+                    self._set_slice_visibility(act, in_bounds, visible)
+                    if in_bounds:
+                        slice_mgr._apply_reslice_plane(
+                            act, ras_point, view_name, is_rad
+                        )
+        for view_name in visibility_changes:
+            stack = getattr(panel, "_slice_stacks_2d", {}).get(view_name)
+            if stack is not None:
+                panel._update_stack_active_layer(stack)
 
     def remove_roi_actor_entries(self, key: str, *actor_keys: str) -> None:
         """Remove selected ROI actor entries from their scenes and registry."""
@@ -282,7 +343,7 @@ class ROISceneManager:
         cropped_data, cropped_affine = cropped
         try:
             contour_actor = _vtk_panel_module().actor.contour_from_roi(
-                cropped_data,
+                (cropped_data > 0).view(np.uint8),
                 affine=cropped_affine,
                 color=assigned_color,
                 opacity=0.5,
@@ -313,15 +374,6 @@ class ROISceneManager:
             logger.error("Cannot add ROI layer: Main scene or image not initialized.")
             return
 
-        data_min = np.min(data)
-        data_max = np.max(data)
-
-        # If data is uniform (e.g., all zeros), set range to (0, 1).
-        # This ensures 0 maps to the start of the LUT (Transparent) and 1 maps to the end (Color).
-        if data_max <= data_min:
-            value_range = (0, 1)
-        else:
-            value_range = (data_min, data_max)
 
         # Get opacity from MainWindow state
         slicer_opacity = 0.5  # Default
@@ -365,13 +417,36 @@ class ROISceneManager:
         roi_z = max(roi_z_ext[0], min(roi_z, roi_z_ext[1]))
 
         try:
-            ax_3d = vp_mod.create_slicer_actor(
-                data,
-                affine,
-                value_range,
-                slicer_opacity,
-                interpolation_mode,
+            slice_mgr = getattr(panel, "slice_manager", None)
+            reslice_mode = bool(
+                slice_mgr is not None
+                and (
+                    slice_mgr.is_reslice_active()
+                    or (
+                        slice_mgr.world_ras_slices
+                        and getattr(panel, "axial_slice_actor", None) is not None
+                        and coordinates.is_axis_aligned_affine(main_img_affine)
+                        and not coordinates.is_axis_aligned_affine(affine)
+                    )
+                )
             )
+            if reslice_mode:
+                ax_3d = vp_mod.create_reslice_slicer_actor(
+                    (data > 0).view(np.uint8),
+                    affine,
+                    (0, 1),
+                    slicer_opacity,
+                    interpolation_mode,
+                    rgba_lut=True,
+                )
+            else:
+                ax_3d = vp_mod.create_slicer_actor(
+                    (data > 0).view(np.uint8),
+                    affine,
+                    (0, 1),
+                    slicer_opacity,
+                    interpolation_mode,
+                )
             if ax_3d is None:
                 raise RuntimeError("Could not create ROI slicer actor.")
             cor_3d = ax_3d.copy()
@@ -380,6 +455,10 @@ class ROISceneManager:
             cor_2d = ax_3d.copy()
             sag_2d = ax_3d.copy()
 
+            for slicer_actor in (ax_3d, cor_3d, sag_3d, ax_2d, cor_2d, sag_2d):
+                mapper = slicer_actor.GetMapper()
+                if mapper is not None and hasattr(mapper, "SetNumberOfThreads"):
+                    mapper.SetNumberOfThreads(1)
             for slicer_actor in (ax_3d, cor_3d, sag_3d, sag_2d):
                 vp_mod.apply_slicer_affine(slicer_actor, affine)
             for slicer_actor in (ax_2d, cor_2d):
@@ -388,29 +467,54 @@ class ROISceneManager:
             is_visible = True
             if panel.main_window:
                 is_visible = panel.main_window.roi_visibility.get(key, True)
-            vis_flag = 1 if is_visible else 0
+            if reslice_mode:
+                ras_point = (
+                    slice_mgr.current_ras_point
+                    if slice_mgr.is_reslice_active()
+                    and slice_mgr.current_ras_point is not None
+                    else np.asarray(world_c, dtype=np.float64)
+                )
+                roi_min, roi_max = coordinates.volume_ras_bounds(
+                    roi_shape, affine, half_voxel=True
+                )
+                for axis, view_name, rad, pair in (
+                    (0, "sagittal", False, (sag_3d, sag_2d)),
+                    (1, "coronal", True, (cor_3d, cor_2d)),
+                    (2, "axial", True, (ax_3d, ax_2d)),
+                ):
+                    in_bounds = bool(
+                        roi_min[axis] <= ras_point[axis] <= roi_max[axis]
+                    )
+                    for act, is_rad in ((pair[0], False), (pair[1], rad)):
+                        act.set_interactive_quality(act is pair[0])
+                        self._set_slice_visibility(act, in_bounds, is_visible)
+                        slice_mgr._apply_reslice_plane(
+                            act, ras_point, view_name, is_rad
+                        )
+            else:
+                for axis, pair in enumerate(((sag_3d, sag_2d), (cor_3d, cor_2d), (ax_3d, ax_2d))):
+                    in_bounds = -0.5 <= roi_vox_c[axis] <= roi_shape[axis] - 0.5
+                    for act in pair:
+                        self._set_slice_visibility(act, in_bounds, is_visible)
 
-            for act in [ax_3d, cor_3d, sag_3d, ax_2d, cor_2d, sag_2d]:
-                act.SetVisibility(vis_flag)
-
-            # Set initial display extents for ALL actors
-            for ax in [ax_3d, ax_2d]:
-                ax.display_extent(
-                    roi_x_ext[0], roi_x_ext[1], roi_y_ext[0], roi_y_ext[1], roi_z, roi_z
-                )
-            for cor in [cor_3d, cor_2d]:
-                cor.display_extent(
-                    roi_x_ext[0], roi_x_ext[1], roi_y, roi_y, roi_z_ext[0], roi_z_ext[1]
-                )
-            for sag in [sag_3d, sag_2d]:
-                sag.display_extent(
-                    roi_x,
-                    roi_x,
-                    roi_y_ext[0],
-                    roi_y_ext[1],
-                    roi_z_ext[0],
-                    roi_z_ext[1],
-                )
+                # Set initial display extents for ALL actors
+                for ax in [ax_3d, ax_2d]:
+                    ax.display_extent(
+                        roi_x_ext[0], roi_x_ext[1], roi_y_ext[0], roi_y_ext[1], roi_z, roi_z
+                    )
+                for cor in [cor_3d, cor_2d]:
+                    cor.display_extent(
+                        roi_x_ext[0], roi_x_ext[1], roi_y, roi_y, roi_z_ext[0], roi_z_ext[1]
+                    )
+                for sag in [sag_3d, sag_2d]:
+                    sag.display_extent(
+                        roi_x,
+                        roi_x,
+                        roi_y_ext[0],
+                        roi_y_ext[1],
+                        roi_z_ext[0],
+                        roi_z_ext[1],
+                    )
 
             # Retain compositing order when a non-binary edit rebuilds a layer.
             previous = panel.roi_slice_actors.get(key, {}).get("axial_2d")
@@ -471,8 +575,10 @@ class ROISceneManager:
             )
             if key in panel.main_window.roi_layers:
                 del panel.main_window.roi_layers[key]
+            getattr(panel.main_window, "roi_visibility", {}).pop(key, None)
+            getattr(panel.main_window, "roi_opacities", {}).pop(key, None)
             if key in panel.roi_slice_actors:
-                del panel.roi_slice_actors[key]
+                panel._remove_actor_set(panel.roi_slice_actors.pop(key))
 
     def apply_display_correction(self, roi_key: str) -> None:
         """Applies display correction only to 2D ROI slices."""
@@ -500,13 +606,13 @@ class ROISceneManager:
         if key not in panel.roi_slice_actors:
             return
 
-        vis_flag = 1 if visible else 0
         changed = False
 
         # Iterate over all actors stored for this key (skip non-vtkProp entries)
         for act in panel.roi_slice_actors[key].values():
             if not act or not isinstance(act, vtk.vtkProp):
                 continue
+            vis_flag = bool(visible and getattr(act, "_roi_in_bounds", True))
             if act.GetVisibility() != vis_flag:
                 act.SetVisibility(vis_flag)
                 changed = True

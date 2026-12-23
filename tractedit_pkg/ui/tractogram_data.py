@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
+
 import numpy as np
 from PyQt6.QtCore import (
     QAbstractTableModel,
@@ -18,7 +20,9 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QTableView,
@@ -31,6 +35,7 @@ from .. import workers
 from ..tractogram_arrays import (
     COLOR_MAPS, DataArray, array_statistics, collect_arrays, colour_range,
 )
+from ..trx_groups import group_members, groups_for_window, valid_group_name
 from ..utils import ColorMode, signals_blocked
 from ..workers import CancellableWorkerThread
 
@@ -94,7 +99,7 @@ class ArrayTableModel(QAbstractTableModel):
             return None
         array = self.array
         if array.association == "membership":
-            return str(int(array.values[self.ids[row]]))
+            return str(int(np.asarray(array.values[self.ids[row]]).item()))
         if array.association == "point":
             if column == 0:
                 return str(self.point_id)
@@ -119,6 +124,8 @@ class _Histogram(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.counts = None
+        self.minimum_text = ""
+        self.maximum_text = ""
         self.setMinimumHeight(90)
         self.setAccessibleName("Value distribution")
 
@@ -128,16 +135,40 @@ class _Histogram(QWidget):
         painter = QPainter(self)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self.palette().highlight())
-        width = self.width() / len(self.counts)
+        metrics = self.fontMetrics()
         maximum = int(self.counts.max())
+        left = metrics.horizontalAdvance(str(maximum)) + 6
+        right = self.width() - 2
+        top = metrics.height()
+        bottom = self.height() - metrics.height() - 3
+        if right <= left or bottom <= top:
+            return
+        width = (right - left) / len(self.counts)
         for index, count in enumerate(self.counts):
-            height = int(count) * (self.height() - 4) / maximum
+            height = int(count) * (bottom - top) / maximum
             painter.drawRect(
-                int(index * width),
-                self.height() - int(height),
+                left + int(index * width),
+                bottom - int(height),
                 max(1, int(width) - 1),
                 int(height),
             )
+        painter.setPen(self.palette().windowText().color())
+        painter.drawLine(left, top, left, bottom)
+        painter.drawLine(left, bottom, right, bottom)
+        painter.drawText(0, top, str(maximum))
+        painter.drawText(left - metrics.horizontalAdvance("0") - 4, bottom, "0")
+        min_text = self.minimum_text
+        max_text = self.maximum_text
+        if not min_text and not max_text:
+            return
+        if min_text == max_text:
+            x = max(left, (left + right - metrics.horizontalAdvance(min_text)) // 2)
+            painter.drawText(x, self.height() - 2, min_text)
+            return
+        painter.drawText(left, self.height() - 2, min_text)
+        max_x = right - metrics.horizontalAdvance(max_text)
+        if max_x >= left + metrics.horizontalAdvance(min_text) + 4:
+            painter.drawText(max_x, self.height() - 2, max_text)
 
 
 class _StatisticsWorker(CancellableWorkerThread):
@@ -211,6 +242,7 @@ class DataInspector(QDialog):
             "identifier across files or exports."
         )
         self.point_id.setRange(0, max(0, len(panel.mw.tractogram_data) - 1))
+        self.point_id.setKeyboardTracking(False)
         self.point_id.setVisible(array.association == "point")
         point_label = QLabel("Streamline index (0-based):")
         point_label.setVisible(array.association == "point")
@@ -238,9 +270,10 @@ class DataInspector(QDialog):
         compute.setEnabled(array.association != "membership")
         compute.clicked.connect(self.compute_statistics)
         statistics_controls.addWidget(compute)
-        cancel = QPushButton("Cancel calculation")
-        cancel.clicked.connect(self.cancel_statistics)
-        statistics_controls.addWidget(cancel)
+        self.cancel_button = QPushButton("Cancel calculation")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.cancel_statistics)
+        statistics_controls.addWidget(self.cancel_button)
         layout.addLayout(statistics_controls)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
@@ -268,6 +301,8 @@ class DataInspector(QDialog):
     def clear_statistics(self):
         self.cancel_statistics()
         self.histogram.counts = None
+        self.histogram.minimum_text = ""
+        self.histogram.maximum_text = ""
         self.histogram.update()
         self.summary.setText(
             "Statistics are calculated on request. Streamline indices are "
@@ -282,22 +317,40 @@ class DataInspector(QDialog):
         self.model.ids = self.panel.scope_ids(self.array, self.scope.currentText())
         self.model.point_id = self.model.ids[0] if len(self.model.ids) else None
         self.model.endResetModel()
-        if self.model.point_id is not None:
+        self.point_id.setEnabled(bool(len(self.model.ids)))
+        if self.model.point_id is not None and self.array.association == "point":
             with signals_blocked(self.point_id):
+                self.point_id.setRange(self.model.ids[0], self.model.ids[-1])
                 self.point_id.setValue(self.model.point_id)
         if not len(self.model.ids):
             self.summary.setText("No entries in this scope.")
 
     def refresh_points(self):
-        self.model.beginResetModel()
+        ids = self.model.ids
+        if not len(ids):
+            return
         value = self.point_id.value()
-        self.model.point_id = value if value in self.model.ids else None
+        index = bisect_left(ids, value)
+        if (
+            index < len(ids)
+            and ids[index] != value
+            and self.model.point_id is not None
+            and value < self.model.point_id
+            and index > 0
+        ):
+            index -= 1
+        original = ids[min(index, len(ids) - 1)]
+        with signals_blocked(self.point_id):
+            self.point_id.setValue(original)
+        self.model.beginResetModel()
+        self.model.point_id = original
         self.model.endResetModel()
 
     def cancel_statistics(self):
         if self.worker is not None:
             self.worker.cancel()
             self.worker = None
+            self.cancel_button.setEnabled(False)
             self.summary.setText("Calculation cancelled.")
 
     def compute_statistics(self):
@@ -310,23 +363,37 @@ class DataInspector(QDialog):
             self.component.value() - 1,
             self.model.ids,
             self.show_statistics,
-            self.summary.setText,
+            self.statistics_failed,
         )
+        self.cancel_button.setEnabled(True)
+
+    def statistics_failed(self, message):
+        if not self.current() or self.worker is None or self.worker.is_cancelled:
+            return
+        self.worker = None
+        self.cancel_button.setEnabled(False)
+        self.summary.setText(message)
 
     def show_statistics(self, result):
         if not self.current() or self.worker is None or self.worker.is_cancelled:
             return
+        self.worker = None
+        self.cancel_button.setEnabled(False)
         if result["count"]:
             low = result["min"]
             high = result["max"]
             low_text = str(low) if isinstance(low, int) else f"{low:.8g}"
             high_text = str(high) if isinstance(high, int) else f"{high:.8g}"
+            self.histogram.minimum_text = low_text
+            self.histogram.maximum_text = high_text
             self.summary.setText(
                 f"Finite values: {result['count']:,} · Non-finite values: "
                 f"{result['missing']:,} · Min: {low_text} · "
                 f"Max: {high_text}"
             )
         else:
+            self.histogram.minimum_text = ""
+            self.histogram.maximum_text = ""
             self.summary.setText(
                 f"No finite values · Non-finite values: {result['missing']:,}"
             )
@@ -442,7 +509,7 @@ class TractogramDataPanel(QWidget):
             "Visible streamlines": f"{len(self.mw.visible_indices):,}",
             "Vertices": f"{vertices:,}",
             "Data arrays": str(len(arrays)),
-            "Groups": str(len(getattr(owner, "groups", {}) or {})),
+            "Groups": str(len(groups_for_window(self.mw))),
             "Coordinates": (
                 "RAS (mm), assumed; source convention unverified"
                 if getattr(self.mw, "original_file_extension", None) in (".vtk", ".vtp")
@@ -501,14 +568,174 @@ class TractogramDataPanel(QWidget):
                                 0,
                                 f"Visible streamlines: {len(self.mw.visible_indices):,}",
                             )
+                        if self.mw.original_file_extension == ".trx":
+                            for row in range(bundle.childCount()):
+                                child = bundle.child(row)
+                                if child.data(0, Qt.ItemDataRole.UserRole) == {"type": "trx_group_filter"}:
+                                    active = bool(self.mw.trx_group_filter)
+                                    if active:
+                                        widget = tree.itemWidget(child, 0)
+                                        label = (
+                                            widget.findChild(QLabel)
+                                            if widget is not None
+                                            else None
+                                        )
+                                        if label is not None:
+                                            label.setText(self.group_filter_label())
+                                    child.setHidden(not active)
+                                    break
                         return
+
+    def create_group(self):
+        mw = self.mw
+        owner = mw.trx_file_reference
+        if owner is None or mw._session_busy or mw._shutdown_requested:
+            return
+        members = mw.visible_indices.intersection(mw.selected_streamline_indices)
+        if not members:
+            return
+        name, ok = QInputDialog.getText(
+            mw, "Create Group from Selection",
+            f"{len(members):,} selected streamlines\nGroup name",
+        )
+        if (
+            not ok
+            or mw.trx_file_reference is not owner
+            or mw._session_busy
+            or mw._shutdown_requested
+            or mw.tractogram_data is None
+        ):
+            return
+        name = name.strip()
+        if not valid_group_name(name):
+            QMessageBox.warning(
+                mw, "Group name", "Use a portable name with letters, digits, "
+                "spaces, hyphens or underscores."
+            )
+            return
+        if name.casefold() in {key.casefold() for key in groups_for_window(mw)}:
+            QMessageBox.warning(mw, "Group name", "A group with this name already exists.")
+            return
+        mw.authored_trx_groups[name] = np.asarray(sorted(members), dtype=np.int64)
+        mark_dirty = getattr(mw, "_mark_dirty", None)
+        if callable(mark_dirty):
+            mark_dirty()
+        mw._update_data_panel_display()
+
+    def delete_groups(self, names):
+        mw = self.mw
+        owner = mw.trx_file_reference
+        if owner is None or mw._session_busy or mw._shutdown_requested:
+            return
+        names = groups_for_window(mw).keys() & names
+        if not names:
+            return
+        listed = "\n".join(sorted(names))
+        question = "Delete this group?" if len(names) == 1 else f"Delete {len(names):,} groups?"
+        answer = QMessageBox.question(
+            mw, "Delete TRX Groups",
+            f"{question}\n\n{listed}\n\n"
+            "The streamlines will remain in the tractogram.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if (answer != QMessageBox.StandardButton.Yes or owner is not mw.trx_file_reference
+                or mw._session_busy or mw._shutdown_requested):
+            return
+        mw.deleted_trx_groups.update((owner.groups or {}).keys() & names)
+        for name in names:
+            mw.authored_trx_groups.pop(name, None)
+        for dialog in self.dialogs[:]:
+            if dialog.array is not None and dialog.array.group in names:
+                dialog.close()
+        if self.selected is not None and self.selected.group in names:
+            self.cancel_colour()
+            self.selected = None
+            self.hide()
+        for key in [k for k in self.fields if k[1] in names]:
+            self.fields.pop(key, None)
+        mark_dirty = getattr(mw, "_mark_dirty", None)
+        if callable(mark_dirty):
+            mark_dirty()
+        remaining = tuple(name for name in mw.trx_group_filter if name not in names)
+        self.use_groups(remaining, filter_view=True)
+        mw._update_data_panel_display()
+
+    def use_groups(self, names, *, filter_view):
+        mw = self.mw
+        if mw.tractogram_data is None:
+            return
+        names = tuple(dict.fromkeys(names))
+        if filter_view and names == mw.trx_group_filter:
+            return
+        try:
+            ids = group_members(groups_for_window(mw), names, len(mw.tractogram_data))
+        except (ValueError, KeyError) as error:
+            QMessageBox.warning(mw, "TRX Groups", str(error))
+            return
+        if filter_view:
+            mw.trx_group_filter = names
+            mw.trx_group_filter_ids = ids
+            if getattr(mw, "session_path", None):
+                mark_dirty = getattr(mw, "_mark_dirty", None)
+                if callable(mark_dirty):
+                    mark_dirty()
+            apply_filters = getattr(
+                mw.roi_manager,
+                "_apply_filters_with_skip_protection",
+                mw.roi_manager.apply_logic_filters,
+            )
+            apply_filters()
+        else:
+            mw.selected_streamline_indices.clear()
+            mw.selected_streamline_indices.update(mw.visible_indices.intersection(ids))
+            if mw._inversion_active:
+                mw._inversion_active = False
+                mw._inversion_keeper_indices.clear()
+                mw.vtk_panel.clear_invert_contour()
+            mw.surface_mapping_manager.selection_changed()
+            mw.vtk_panel.update_highlight()
+            mw._update_action_states()
+
+    def attach_group_filter(self, parent):
+        item = QTreeWidgetItem(parent)
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        item.setData(0, Qt.ItemDataRole.UserRole, {"type": "trx_group_filter"})
+        widget = QWidget()
+        layout = QHBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        active = bool(self.mw.trx_group_filter)
+        label = QLabel(self.group_filter_label() if active else "")
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        layout.addWidget(label, 1)
+        clear = QPushButton("Clear")
+        clear.setAccessibleName("Clear group filter")
+        clear.clicked.connect(lambda: self.use_groups((), filter_view=True))
+        layout.addWidget(clear)
+        self.mw.data_tree_widget.setItemWidget(item, 0, widget)
+        item.setHidden(not active)
+
+    def group_filter_label(self):
+        mw = self.mw
+        return (f"Group filter · {', '.join(mw.trx_group_filter)} · "
+                f"{len(mw.visible_indices):,} of {len(mw.trx_group_filter_ids):,} visible")
+
+    def build_sampled_fields(self, parent, names):
+        self.sync()
+        root = QTreeWidgetItem(parent, ["Sampled maps (per vertex)"])
+        root.setExpanded(True)
+        self.fields = {}
+        for name in sorted(names):
+            array = DataArray("point", name, self.mw.scalar_data_per_point[name])
+            self.fields[self.key(array)] = array
+            self.add_field(root, array)
 
     def build_tree(self, parent):
         self.sync()
         arrays = collect_arrays(self.mw)
         self.fields = {self.key(array): array for array in arrays}
         self.build_information(parent, arrays)
-        owner = self.mw.trx_file_reference
         if any(array.association != "group" for array in arrays):
             root = QTreeWidgetItem(parent, ["Data arrays"])
             root.setExpanded(True)
@@ -522,9 +749,10 @@ class TractogramDataPanel(QWidget):
                     group.setExpanded(len(fields) <= 10)
                     for array in fields:
                         self.add_field(group, array)
-        groups = getattr(owner, "groups", {}) or {}
+        groups = groups_for_window(self.mw)
         if groups:
             root = QTreeWidgetItem(parent, ["Groups"])
+            root.setData(0, Qt.ItemDataRole.UserRole, {"type": "trx_groups"})
             for name, values in groups.items():
                 array = DataArray("membership", name, values, name)
                 self.fields[self.key(array)] = array
@@ -602,8 +830,11 @@ class TractogramDataPanel(QWidget):
         return range(count) if len(ids) == count else sorted(ids)
 
     def inspect_values(self):
-        if self.selected is not None and self.is_current(self.source):
-            dialog = DataInspector(self, self.selected)
+        self.inspect_array(self.selected)
+
+    def inspect_array(self, array):
+        if array is not None and self.is_current(self.source):
+            dialog = DataInspector(self, array)
             self.dialogs.append(dialog)
             dialog.show()
 

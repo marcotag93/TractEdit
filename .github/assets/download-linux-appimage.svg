@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="310" height="34" viewBox="0 0 310 34" role="img" aria-label="Download for LINUX: APPIMAGE (X86_64)">
+  <title>Download for LINUX: APPIMAGE (X86_64)</title>
+  <clipPath id="clip">
+    <rect width="310" height="34" rx="4"/>
+  </clipPath>
+  <g clip-path="url(#clip)">
+    <rect width="110" height="34" fill="#24292f"/>
+    <rect x="110" width="200" height="34" fill="#30363d"/>
+    <line x1="110" y1="0" x2="110" y2="34" stroke="#444c56" stroke-width="1"/>
+  </g>
+  <rect x="0.5" y="0.5" width="309" height="33" rx="3.5" fill="none" stroke="#444c56" stroke-width="1"/>
+  <g transform="translate(13 10) scale(0.583333)"><path d="M12 1.5c-2.6 0-4.2 1.9-4.2 4.7 0 1.4-.3 2.4-1.2 3.8-1.2 1.8-2.2 3.8-2.2 6 0 1.5.7 2.8 1.9 3.6-.8.4-1.3 1-1.3 1.7 0 .8.9 1.2 2.3 1.2 1.2 0 2.3-.3 3.1-.8.5.1 1 .2 1.6.2s1.1-.1 1.6-.2c.8.5 1.9.8 3.1.8 1.4 0 2.3-.4 2.3-1.2 0-.7-.5-1.3-1.3-1.7 1.2-.8 1.9-2.1 1.9-3.6 0-2.2-1-4.2-2.2-6-.9-1.4-1.2-2.4-1.2-3.8 0-2.8-1.6-4.7-4.2-4.7z" fill="#ffffff"/><circle cx="10.2" cy="5.6" r="0.95" fill="#24292f"/><circle cx="13.8" cy="5.6" r="0.95" fill="#24292f"/><path d="M9.6 7.8c.9 1.1 3.9 1.1 4.8 0-.8-.6-4-.6-4.8 0z" fill="#24292f"/><ellipse cx="12" cy="14.9" rx="3.4" ry="4.4" fill="#24292f"/><ellipse cx="12" cy="14.9" rx="2.3" ry="3.3" fill="#ffffff"/></g>
+  <g font-family="Segoe UI,Verdana,Geneva,DejaVu Sans,Arial,sans-serif" font-size="10.5" text-anchor="middle" text-rendering="geometricPrecision">
+    <text x="69" y="21" fill="#e6edf3" font-weight="600" letter-spacing="0.6">LINUX</text>
+    <text x="210" y="21" fill="#ffffff" font-weight="700" letter-spacing="0.5">APPIMAGE (X86_64)</text>
+  </g>
+</svg>

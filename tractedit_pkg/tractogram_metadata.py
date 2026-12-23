@@ -141,6 +141,17 @@ def _as_numeric_vtk_array(values: Any, field_name: str) -> np.ndarray:
     return np.ascontiguousarray(array)
 
 
+def packed_sequence_data(sequence):
+    """Return rows in logical streamline order, sharing contiguous storage."""
+    offsets = sequence._offsets
+    lengths = sequence._lengths
+    if not len(offsets):
+        return sequence._data[:0]
+    if np.array_equal(offsets[1:], offsets[:-1] + lengths[:-1]):
+        return sequence._data[offsets[0]:offsets[-1] + lengths[-1]]
+    return sequence.get_data()
+
+
 def add_vtk_metadata(
     poly_data: Any,
     tractogram: nib.streamlines.Tractogram,
@@ -170,7 +181,7 @@ def add_vtk_metadata(
                 raise ValueError(
                     f"Per-point metadata field '{name}' does not match point counts."
                 )
-            flat = sequence._data
+            flat = packed_sequence_data(sequence)
         else:
             values = [np.asarray(item) for item in sequence]
             if any(

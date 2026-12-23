@@ -48,15 +48,99 @@ class MeshSceneManager:
 
     def __init__(self, vtk_panel: "VTKPanel") -> None:
         self.panel = vtk_panel
+        self.slice_contours = {}
+
+    def set_slice_contours(self, key, enabled):
+        if enabled:
+            self.slice_contours.setdefault(key, {})
+        else:
+            for scene, actor, _ in self.slice_contours.pop(key, {}).values():
+                scene.rm(actor)
+        self.panel._render_all()
+
+    def sync_slice_contours(self):
+        from .actors import apply_slicer_affine
+        from .slice_manager import ORTHO_VIEW_SPECS
+
+        panel = self.panel
+        for key, views in self.slice_contours.items():
+            layer = panel.main_window.mesh_layers.get(key)
+            affine = panel.main_window.anatomical_image_affine
+            if layer is None or affine is None:
+                for _, actor, _ in views.values():
+                    actor.VisibilityOff()
+                continue
+            transform = np.asarray(layer["source_to_ras"])
+            to_voxel = np.linalg.solve(affine, transform)
+            slice_mgr = getattr(panel, "slice_manager", None)
+            reslice_active = bool(
+                slice_mgr is not None
+                and slice_mgr.is_reslice_active()
+                and slice_mgr.current_ras_point is not None
+            )
+            inv_transform = np.linalg.inv(transform) if reslice_active else None
+            for spec in ORTHO_VIEW_SPECS:
+                scene = getattr(panel, f"{spec.name}_scene", None)
+                image = getattr(panel, f"{spec.name}_slice_actor_2d", None)
+                if scene is None or image is None:
+                    if spec.name in views:
+                        views[spec.name][1].VisibilityOff()
+                    continue
+                if spec.name not in views:
+                    plane = vtk.vtkPlane()
+                    cutter = vtk.vtkPlaneCutter()
+                    cutter.SetPlane(plane)
+                    cutter.SetInputData(layer["polydata"])
+                    mapper = vtk.vtkPolyDataMapper()
+                    mapper.SetInputConnection(cutter.GetOutputPort())
+                    mapper.ScalarVisibilityOff()
+                    mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0, -2)
+                    actor = vtk.vtkActor()
+                    actor.SetMapper(mapper)
+                    actor.PickableOff()
+                    actor.GetProperty().LightingOff()
+                    apply_slicer_affine(actor, transform, spec.radiological)
+                    scene.add(actor)
+                    views[spec.name] = scene, actor, plane
+                _, actor, plane = views[spec.name]
+                actor.SetVisibility(layer["visible"] and image.GetVisibility())
+                if actor.GetVisibility():
+                    if reslice_active:
+                        world_normal = np.zeros(3, dtype=np.float64)
+                        world_normal[spec.slice_axis] = 1.0
+                        local_normal = transform[:3, :3].T @ world_normal
+                        local_origin = (
+                            inv_transform
+                            @ np.append(slice_mgr.current_ras_point, 1.0)
+                        )[:3]
+                        plane.SetNormal(*local_normal)
+                        plane.SetOrigin(*local_origin)
+                    else:
+                        slice_index = panel.current_slice_indices.get(spec.axis)
+                        if slice_index is None:
+                            actor.VisibilityOff()
+                            continue
+                        row = to_voxel[spec.slice_axis]
+                        normal = row[:3]
+                        level = slice_index - row[3]
+                        plane.SetNormal(*normal)
+                        plane.SetOrigin(*(normal * (level / np.dot(normal, normal))))
+                    actor.GetProperty().SetColor(*layer["color"])
 
     def set_interaction_multisamples(self, samples: int) -> None:
         """Keep peeling requirements and the interaction quality setting in sync."""
         panel = self.panel
         if panel._mesh_render_settings is not None:
+            self._set_peeling_quality()
             panel._mesh_render_settings["multisamples"] = samples
             panel.render_window.SetMultiSamples(0)
         else:
             panel.render_window.SetMultiSamples(samples)
+
+    def _set_peeling_quality(self):
+        interacting = getattr(self.panel, "_is_interacting", False)
+        self.panel.scene.SetMaximumNumberOfPeels(6 if interacting else 100)
+        self.panel.scene.SetOcclusionRatio(0.08 if interacting else 0.02)
 
     def sync_mesh_transparency(self) -> None:
         """Use ordered transparency only while a visible mesh part needs it."""
@@ -66,6 +150,7 @@ class MeshSceneManager:
             actor.GetVisibility() and actor.GetProperty().GetOpacity() > 0.0
             and (
                 actor.GetProperty().GetOpacity() < 1.0
+                or getattr(actor.GetMapper(), "_has_vertex_transparency", False)
                 or (
                     (presentation := presentations.get(key)) is not None
                     and presentation.enabled and presentation.has_transparency
@@ -75,12 +160,13 @@ class MeshSceneManager:
         )
         if not translucent:
             mapping = getattr(panel.main_window, "surface_mapping_manager", None)
-            presentation = getattr(mapping, "presentation", None)
-            mapped_surface = getattr(presentation, "map_actor", None)
-            translucent = bool(
-                mapped_surface is not None and mapped_surface.GetVisibility()
-                and 0.0 < mapped_surface.GetProperty().GetOpacity() < 1.0
-            )
+            for owner in (mapping, *getattr(mapping, "other_meshes", {}).values()):
+                presentation = getattr(owner, "presentation", None)
+                surface = getattr(presentation, "map_actor", None)
+                if (surface is not None and surface.GetVisibility()
+                        and 0.0 < surface.GetProperty().GetOpacity() < 1.0):
+                    translucent = True
+                    break
         if not translucent:
             translucent = any(
                 actor.GetVisibility() and 0.0 < actor.GetProperty().GetOpacity() < 1.0
@@ -96,8 +182,7 @@ class MeshSceneManager:
             }
             panel.render_window.SetMultiSamples(0)
             panel.scene.SetUseDepthPeeling(True)
-            panel.scene.SetMaximumNumberOfPeels(100)
-            panel.scene.SetOcclusionRatio(0.0)
+            self._set_peeling_quality()
         elif not translucent and panel._mesh_render_settings is not None:
             settings = panel._mesh_render_settings
             panel.render_window.SetMultiSamples(settings["multisamples"])
@@ -116,6 +201,20 @@ class MeshSceneManager:
         mesh_actor = vp_mod.create_mesh_actor(
             layer["polydata"], layer["source_to_ras"], layer["color"], layer["opacity"]
         )
+        if "cortical_overlay" in layer:
+            from ..mesh_io.cortical_overlay import overlay_mapper
+
+            overlay_info = layer.get("cortical_overlay_info")
+            if isinstance(overlay_info, dict) and overlay_info.get("kind") == "scalar":
+                mapper = overlay_mapper(
+                    layer["polydata"],
+                    layer["cortical_overlay"],
+                    colormap=overlay_info["colormap"],
+                    scalar_range=overlay_info["scalar_range"],
+                )
+            else:
+                mapper = overlay_mapper(layer["polydata"], layer["cortical_overlay"])
+            mesh_actor.SetMapper(mapper)
         mesh_actor.SetVisibility(
             layer["visible"] and layer["presentation"]["surface"]["enabled"]
         )
@@ -164,13 +263,21 @@ class MeshSceneManager:
         mesh_actor = panel.mesh_actors.get(key)
         if mesh_actor is None:
             return
+        contours = self.slice_contours.pop(key, {})
+        for scene, actor, _ in contours.values():
+            scene.rm(actor)
         panel.scene.rm(mesh_actor)
         panel.discard_mesh_texture(key)
         panel._discard_mesh_components(key)
         del panel.mesh_actors[key]
+        hover = getattr(getattr(panel, "main_window", None), "scene_hover_controller", None)
+        if hover is not None:
+            hover.on_mesh_removed(key)
         panel._sync_mesh_transparency()
         panel.scene.reset_clipping_range()
-        if render:
+        if render and contours:
+            panel._render_all()
+        elif render:
             panel.render_window.Render()
 
     def release_mesh_component(self, actor: vtk.vtkActor) -> None:
@@ -424,6 +531,11 @@ class MeshSceneManager:
             )
             if changed:
                 panel.scene.reset_clipping_range()
+            if key in self.slice_contours:
+                self.sync_slice_contours()
+                if render:
+                    panel._render_all()
+                    return True
             if render and changed:
                 panel.render_window.Render()
                 return True
@@ -531,7 +643,9 @@ class MeshSceneManager:
                     part.actor.GetProperty().SetColor(*color)
         if presentation is None or not presentation.enabled:
             mesh_actor.GetProperty().SetColor(*color)
-        if render:
+        if render and key in self.slice_contours:
+            panel._render_all()
+        elif render:
             panel.render_window.Render()
 
     def maximum_texture_size(self) -> int:
@@ -693,8 +807,7 @@ class MeshSceneManager:
         presentation.release(panel.render_window)
         panel._sync_mesh_transparency()
 
-    def fit_mesh_in_view(self, key: str, *, render: bool = True) -> None:
-        """Frame one surface's RAS bounds, preserving the viewing direction."""
+    def mesh_bounds(self, key: str):
         panel = self.panel
         mesh_actor = panel.mesh_actors.get(key)
         if mesh_actor is None:
@@ -704,9 +817,15 @@ class MeshSceneManager:
             full_actor = vtk.vtkActor()
             full_actor.SetMapper(presentation.uniform_mapper)
             full_actor.SetUserMatrix(mesh_actor.GetUserMatrix())
-            bounds = full_actor.GetBounds()
-        else:
-            bounds = mesh_actor.GetBounds()
+            return full_actor.GetBounds()
+        return mesh_actor.GetBounds()
+
+    def fit_mesh_in_view(self, key: str, *, render: bool = True) -> None:
+        """Frame one surface's RAS bounds, preserving the viewing direction."""
+        panel = self.panel
+        bounds = self.mesh_bounds(key)
+        if bounds is None:
+            return
         panel.scene.ResetCamera(bounds)
         panel.scene.reset_clipping_range()
         if render:

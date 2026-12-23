@@ -70,3 +70,35 @@ def rgb_display_values(data):
     return np.rint(
         np.clip(np.nan_to_num(values, nan=0.0, posinf=255.0, neginf=0.0) * scale, 0, 255)
     ).astype(np.uint8)
+
+
+def compute_scalar_intensity_ranges(
+    image_data: np.ndarray,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Return (auto_range, full_range) in native memory order without unnecessary copies."""
+    flat = np.ravel(image_data, order="K")
+    if flat.size == 0:
+        return (0.0, 1.0), (0.0, 1.0)
+
+    low, high = float(flat.min()), float(flat.max())
+    if np.isfinite(low) and np.isfinite(high):
+        img_min, img_max = map(float, np.percentile(flat, (5, 99)))
+        img_max = img_max + (img_max - img_min) / 5.0
+        has_finite = True
+    else:
+        finite_data = flat[np.isfinite(flat)]
+        has_finite = finite_data.size > 0
+        if has_finite:
+            img_min, img_max = map(float, np.percentile(finite_data, (5, 99)))
+            img_max = img_max + (img_max - img_min) / 5.0
+            low, high = float(finite_data.min()), float(finite_data.max())
+        else:
+            img_min, img_max = 0.0, 1.0
+
+    if img_max <= img_min:
+        value_range = (img_min - 1.0, img_max + 1.0)
+    else:
+        value_range = (float(img_min), float(img_max))
+
+    full_range = (low, high) if has_finite and low < high else value_range
+    return value_range, full_range

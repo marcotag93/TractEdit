@@ -6,6 +6,60 @@ from __future__ import annotations
 
 import numpy as np
 from numba.pycc import CC
+from numba.extending import register_jitable
+
+
+@register_jitable
+def _clip_axis(start, delta, lower, upper, enter, leave):
+    """Clip [enter, leave] along one axis of an axis-aligned box."""
+    if not np.isfinite(delta):
+        return 1.0, 0.0
+    if delta == 0.0:
+        if not (lower <= start <= upper):
+            return 1.0, 0.0
+        return enter, leave
+    first = (lower - start) / delta
+    last = (upper - start) / delta
+    if first > last:
+        first, last = last, first
+    if first > enter:
+        enter = first
+    if last < leave:
+        leave = last
+    return enter, leave
+
+
+@register_jitable
+def _clip_segment(sx, sy, sz, dx, dy, dz, lx, ly, lz, ux, uy, uz):
+    """Return the segment parameter interval inside an axis-aligned box."""
+    enter, leave = _clip_axis(sx, dx, lx, ux, 0.0, 1.0)
+    if enter > leave:
+        return enter, leave
+    enter, leave = _clip_axis(sy, dy, ly, uy, enter, leave)
+    if enter > leave:
+        return enter, leave
+    return _clip_axis(sz, dz, lz, uz, enter, leave)
+
+
+@register_jitable
+def _clip_oriented_axis(start, delta, lower, upper, enter, leave):
+    if not (np.isfinite(start) and np.isfinite(delta)):
+        return 1.0, 0.0
+    if abs(delta) < 1e-15:
+        if not (lower <= start <= upper):
+            return 1.0, 0.0
+        return enter, leave
+    first = (lower - start) / delta
+    last = (upper - start) / delta
+    if not (np.isfinite(first) and np.isfinite(last)):
+        return 1.0, 0.0
+    if first > last:
+        first, last = last, first
+    if first > enter:
+        enter = first
+    if last < leave:
+        leave = last
+    return enter, leave
 
 
 def register_streamline_kernels(compiler: CC) -> None:
@@ -13,50 +67,42 @@ def register_streamline_kernels(compiler: CC) -> None:
 
     # -- Streamline resampling ------------------------------------------
 
-    @compiler.export(
-        "resample_streamline",
-        "float64[:,::1](float64[:,::1], int64)",
-    )
-    def resample_streamline(streamline, nb_points):
-        """Resample a streamline to *nb_points* using linear interpolation."""
+    @register_jitable
+    def resample_into(streamline, result, cum_dists):
+        nb_points = len(result)
         n_pts = streamline.shape[0]
 
         if n_pts == 0:
             raise ValueError("Cannot resample an empty streamline.")
-        if nb_points < 2:
-            raise ValueError("Resampling requires at least two output points.")
         for point_index in range(n_pts):
             for axis in range(3):
                 if not np.isfinite(streamline[point_index, axis]):
                     raise ValueError("Streamline coordinates must be finite.")
 
         if n_pts == 1:
-            result = np.empty((nb_points, 3), dtype=np.float64)
             for i in range(nb_points):
                 result[i, 0] = streamline[0, 0]
                 result[i, 1] = streamline[0, 1]
                 result[i, 2] = streamline[0, 2]
-            return result
+            return
 
         # Cumulative arc-length distances
-        cum_dists = np.zeros(n_pts, dtype=np.float64)
+        cum_dists[0] = 0.0
         for i in range(1, n_pts):
-            dx = streamline[i, 0] - streamline[i - 1, 0]
-            dy = streamline[i, 1] - streamline[i - 1, 1]
-            dz = streamline[i, 2] - streamline[i - 1, 2]
+            dx = np.float64(streamline[i, 0]) - np.float64(streamline[i - 1, 0])
+            dy = np.float64(streamline[i, 1]) - np.float64(streamline[i - 1, 1])
+            dz = np.float64(streamline[i, 2]) - np.float64(streamline[i - 1, 2])
             cum_dists[i] = cum_dists[i - 1] + np.sqrt(dx * dx + dy * dy + dz * dz)
 
-        total_length = cum_dists[-1]
+        total_length = cum_dists[n_pts - 1]
         if total_length == 0:
-            result = np.empty((nb_points, 3), dtype=np.float64)
             for i in range(nb_points):
                 result[i, 0] = streamline[0, 0]
                 result[i, 1] = streamline[0, 1]
                 result[i, 2] = streamline[0, 2]
-            return result
+            return
 
         # Interpolate at uniform arc-length intervals
-        result = np.empty((nb_points, 3), dtype=np.float64)
         for i in range(nb_points):
             target_dist = total_length * i / (nb_points - 1)
 
@@ -79,16 +125,26 @@ def register_streamline_kernels(compiler: CC) -> None:
 
             t = (target_dist - seg_start) / seg_len if seg_len > 0 else 0.0
 
-            result[i, 0] = streamline[seg_idx, 0] + t * (
-                streamline[seg_idx + 1, 0] - streamline[seg_idx, 0]
+            result[i, 0] = np.float64(streamline[seg_idx, 0]) + t * (
+                np.float64(streamline[seg_idx + 1, 0]) - np.float64(streamline[seg_idx, 0])
             )
-            result[i, 1] = streamline[seg_idx, 1] + t * (
-                streamline[seg_idx + 1, 1] - streamline[seg_idx, 1]
+            result[i, 1] = np.float64(streamline[seg_idx, 1]) + t * (
+                np.float64(streamline[seg_idx + 1, 1]) - np.float64(streamline[seg_idx, 1])
             )
-            result[i, 2] = streamline[seg_idx, 2] + t * (
-                streamline[seg_idx + 1, 2] - streamline[seg_idx, 2]
+            result[i, 2] = np.float64(streamline[seg_idx, 2]) + t * (
+                np.float64(streamline[seg_idx + 1, 2]) - np.float64(streamline[seg_idx, 2])
             )
 
+    @compiler.export(
+        "resample_streamline",
+        "float64[:,::1](float64[:,::1], int64)",
+    )
+    def resample_streamline(streamline, nb_points):
+        """Resample a streamline to *nb_points* using linear interpolation."""
+        if nb_points < 2:
+            raise ValueError("Resampling requires at least two output points.")
+        result = np.empty((nb_points, 3), dtype=np.float64)
+        resample_into(streamline, result, np.empty(len(streamline), dtype=np.float64))
         return result
 
     # -- ROI-streamline intersection ------------------------------------
@@ -98,53 +154,220 @@ def register_streamline_kernels(compiler: CC) -> None:
         "boolean(float64[:,::1], float64[:,::1], float64[::1],"
         " uint8[:,:,::1], int64[::1])",
     )
+    @register_jitable
     def check_streamline_roi_intersection(streamline, R, T, roi_data, dims):
-        """Check if a streamline intersects an ROI volume.
+        """Traverse original segments in voxel coordinates, clipped to the grid."""
+        dim0 = dims[0]
+        dim1 = dims[1]
+        dim2 = dims[2]
+        if dim0 <= 0 or dim1 <= 0 or dim2 <= 0:
+            return False
+        upper0 = dim0 - 0.5
+        upper1 = dim1 - 0.5
+        upper2 = dim2 - 0.5
+        previous_valid = False
+        previous_cell_valid = False
+        px = 0.0
+        py = 0.0
+        pz = 0.0
+        prev_ix = 0
+        prev_iy = 0
+        prev_iz = 0
 
-        Transforms each point to voxel coordinates via the inverse affine
-        (split into rotation *R* and translation *T*), then looks up the
-        ROI volume.
-        """
-        n_pts = streamline.shape[0]
+        for i in range(len(streamline)):
+            sx = streamline[i, 0]
+            sy = streamline[i, 1]
+            sz = streamline[i, 2]
+            cx = sx * R[0, 0] + sy * R[1, 0] + sz * R[2, 0] + T[0]
+            cy = sx * R[0, 1] + sy * R[1, 1] + sz * R[2, 1] + T[1]
+            cz = sx * R[0, 2] + sy * R[1, 2] + sz * R[2, 2] + T[2]
+            if not (np.isfinite(cx) and np.isfinite(cy) and np.isfinite(cz)):
+                previous_valid = False
+                previous_cell_valid = False
+                continue
 
-        for i in range(n_pts):
-            vx = (
-                streamline[i, 0] * R[0, 0]
-                + streamline[i, 1] * R[1, 0]
-                + streamline[i, 2] * R[2, 0]
-                + T[0]
+            cell_valid = (
+                -1e15 < cx < 1e15 and -1e15 < cy < 1e15 and -1e15 < cz < 1e15
             )
-            vy = (
-                streamline[i, 0] * R[0, 1]
-                + streamline[i, 1] * R[1, 1]
-                + streamline[i, 2] * R[2, 1]
-                + T[1]
-            )
-            vz = (
-                streamline[i, 0] * R[0, 2]
-                + streamline[i, 1] * R[1, 2]
-                + streamline[i, 2] * R[2, 2]
-                + T[2]
-            )
+            ix = 0
+            iy = 0
+            iz = 0
+            if cell_valid:
+                ix = int(np.rint(cx))
+                iy = int(np.rint(cy))
+                iz = int(np.rint(cz))
+                if 0 <= ix < dim0 and 0 <= iy < dim1 and 0 <= iz < dim2:
+                    if roi_data[ix, iy, iz]:
+                        return True
 
-            ix = int(np.round(vx))
-            iy = int(np.round(vy))
-            iz = int(np.round(vz))
-
-            if (
-                ix >= 0
-                and ix < dims[0]
-                and iy >= 0
-                and iy < dims[1]
-                and iz >= 0
-                and iz < dims[2]
+            if previous_valid and not (
+                previous_cell_valid
+                and cell_valid
+                and abs(ix - prev_ix) + abs(iy - prev_iy) + abs(iz - prev_iz) <= 1
             ):
-                if roi_data[ix, iy, iz] > 0:
-                    return True
+                dx = cx - px
+                dy = cy - py
+                dz = cz - pz
+                enter, leave = _clip_segment(
+                    px, py, pz, dx, dy, dz,
+                    -0.5, -0.5, -0.5, upper0, upper1, upper2,
+                )
+                if enter < leave:
+                    c0 = px + enter * dx
+                    if dx == 0.0:
+                        cell0 = int(np.rint(c0))
+                        t0 = np.inf
+                        step0 = 0
+                    else:
+                        cell0 = int(np.floor(c0 + 0.5))
+                        if cell0 < 0:
+                            cell0 = 0
+                        elif cell0 >= dim0:
+                            cell0 = dim0 - 1
+                        step0 = 1 if dx > 0.0 else -1
+                        t0 = (cell0 + 0.5 * step0 - px) / dx
+
+                    c1 = py + enter * dy
+                    if dy == 0.0:
+                        cell1 = int(np.rint(c1))
+                        t1 = np.inf
+                        step1 = 0
+                    else:
+                        cell1 = int(np.floor(c1 + 0.5))
+                        if cell1 < 0:
+                            cell1 = 0
+                        elif cell1 >= dim1:
+                            cell1 = dim1 - 1
+                        step1 = 1 if dy > 0.0 else -1
+                        t1 = (cell1 + 0.5 * step1 - py) / dy
+
+                    c2 = pz + enter * dz
+                    if dz == 0.0:
+                        cell2 = int(np.rint(c2))
+                        t2 = np.inf
+                        step2 = 0
+                    else:
+                        cell2 = int(np.floor(c2 + 0.5))
+                        if cell2 < 0:
+                            cell2 = 0
+                        elif cell2 >= dim2:
+                            cell2 = dim2 - 1
+                        step2 = 1 if dz > 0.0 else -1
+                        t2 = (cell2 + 0.5 * step2 - pz) / dz
+
+                    while (
+                        0 <= cell0 < dim0
+                        and 0 <= cell1 < dim1
+                        and 0 <= cell2 < dim2
+                    ):
+                        next_t = t0 if t0 < t1 else t1
+                        if t2 < next_t:
+                            next_t = t2
+                        if next_t > enter and roi_data[cell0, cell1, cell2]:
+                            return True
+                        if next_t >= leave:
+                            break
+                        if t0 == next_t:
+                            cell0 += step0
+                            t0 = (cell0 + 0.5 * step0 - px) / dx
+                        if t1 == next_t:
+                            cell1 += step1
+                            t1 = (cell1 + 0.5 * step1 - py) / dy
+                        if t2 == next_t:
+                            cell2 += step2
+                            t2 = (cell2 + 0.5 * step2 - pz) / dz
+                        if next_t > enter:
+                            enter = next_t
+
+            px = cx
+            py = cy
+            pz = cz
+            prev_ix = ix
+            prev_iy = iy
+            prev_iz = iz
+            previous_valid = True
+            previous_cell_valid = cell_valid
 
         return False
 
+    @compiler.export(
+        "check_roi_intersection_chunk",
+        "void(float32[:,::1], int64[::1], int64[::1], int64[::1], float64[:,::1],"
+        " float64[::1], uint8[:,:,::1], int64[::1], boolean[::1], int64, int64)",
+    )
+    @compiler.export(
+        "check_roi_intersection_chunk_f64",
+        "void(float64[:,::1], int64[::1], int64[::1], int64[::1], float64[:,::1],"
+        " float64[::1], uint8[:,:,::1], int64[::1], boolean[::1], int64, int64)",
+    )
+    def check_roi_intersection_chunk(data, offsets, lengths, ids, R, T, mask,
+                                     dims, hits, start_i, end_i):
+        for i in range(start_i, end_i):
+            index = ids[i]
+            start = offsets[index]
+            hits[i] = check_streamline_roi_intersection(
+                data[start:start + lengths[index]], R, T, mask, dims
+            )
+
     # -- Centroid with MDF alignment ------------------------------------
+
+    @compiler.export("accumulate_aligned", "void(float64[:,::1], float64[:,::1], float64[:,::1])")
+    @register_jitable
+    def accumulate_aligned(ref, s, centroid):
+        nb_points = len(ref)
+        # Direct distance
+        d_direct = 0.0
+        for k in range(nb_points):
+            dx = ref[k, 0] - s[k, 0]
+            dy = ref[k, 1] - s[k, 1]
+            dz = ref[k, 2] - s[k, 2]
+            d_direct += np.sqrt(dx * dx + dy * dy + dz * dz)
+        d_direct /= nb_points
+
+        # Flipped distance
+        d_flipped = 0.0
+        for k in range(nb_points):
+            flipped_k = nb_points - 1 - k
+            dx = ref[k, 0] - s[flipped_k, 0]
+            dy = ref[k, 1] - s[flipped_k, 1]
+            dz = ref[k, 2] - s[flipped_k, 2]
+            d_flipped += np.sqrt(dx * dx + dy * dy + dz * dz)
+        d_flipped /= nb_points
+
+        # Accumulate the better-aligned version
+        if d_flipped < d_direct:
+            for k in range(nb_points):
+                flipped_k = nb_points - 1 - k
+                centroid[k, 0] += s[flipped_k, 0]
+                centroid[k, 1] += s[flipped_k, 1]
+                centroid[k, 2] += s[flipped_k, 2]
+        else:
+            for k in range(nb_points):
+                centroid[k, 0] += s[k, 0]
+                centroid[k, 1] += s[k, 1]
+                centroid[k, 2] += s[k, 2]
+
+    @compiler.export(
+        "accumulate_centroid_chunk",
+        "void(float32[:,::1], int64[::1], int64[::1], int64[::1], float64[:,::1],"
+        " float64[:,::1], int64, int64)",
+    )
+    @compiler.export(
+        "accumulate_centroid_chunk_f64",
+        "void(float64[:,::1], int64[::1], int64[::1], int64[::1], float64[:,::1],"
+        " float64[:,::1], int64, int64)",
+    )
+    def accumulate_centroid_chunk(data, offsets, lengths, ids, ref, total, start, end):
+        sampled = np.empty_like(ref)
+        distances = np.empty(0, dtype=np.float64)
+        for i in range(start, end):
+            index = ids[i]
+            offset = offsets[index]
+            line = data[offset:offset + lengths[index]]
+            if len(line) > len(distances):
+                distances = np.empty(len(line), dtype=np.float64)
+            resample_into(line, sampled, distances)
+            accumulate_aligned(ref, sampled, total)
 
     @compiler.export(
         "compute_centroid",
@@ -176,37 +399,7 @@ def register_streamline_kernels(compiler: CC) -> None:
         for i in range(1, n):
             s = resampled[i]
 
-            # Direct distance
-            d_direct = 0.0
-            for k in range(nb_points):
-                dx = ref[k, 0] - s[k, 0]
-                dy = ref[k, 1] - s[k, 1]
-                dz = ref[k, 2] - s[k, 2]
-                d_direct += np.sqrt(dx * dx + dy * dy + dz * dz)
-            d_direct /= nb_points
-
-            # Flipped distance
-            d_flipped = 0.0
-            for k in range(nb_points):
-                flipped_k = nb_points - 1 - k
-                dx = ref[k, 0] - s[flipped_k, 0]
-                dy = ref[k, 1] - s[flipped_k, 1]
-                dz = ref[k, 2] - s[flipped_k, 2]
-                d_flipped += np.sqrt(dx * dx + dy * dy + dz * dz)
-            d_flipped /= nb_points
-
-            # Accumulate the better-aligned version
-            if d_flipped < d_direct:
-                for k in range(nb_points):
-                    flipped_k = nb_points - 1 - k
-                    centroid[k, 0] += s[flipped_k, 0]
-                    centroid[k, 1] += s[flipped_k, 1]
-                    centroid[k, 2] += s[flipped_k, 2]
-            else:
-                for k in range(nb_points):
-                    centroid[k, 0] += s[k, 0]
-                    centroid[k, 1] += s[k, 1]
-                    centroid[k, 2] += s[k, 2]
+            accumulate_aligned(ref, s, centroid)
 
         # Average
         for k in range(nb_points):
@@ -388,6 +581,12 @@ def register_streamline_kernels(compiler: CC) -> None:
     )
     def check_box_chunk(data, offsets, box_min, box_max, results, start_i, end_i):
         """Check box intersection for streamlines in [start_i, end_i)."""
+        bmin0 = box_min[0]
+        bmin1 = box_min[1]
+        bmin2 = box_min[2]
+        bmax0 = box_max[0]
+        bmax1 = box_max[1]
+        bmax2 = box_max[2]
         for i in range(start_i, end_i):
             start_idx = offsets[i]
             end_idx = offsets[i + 1]
@@ -400,15 +599,26 @@ def register_streamline_kernels(compiler: CC) -> None:
                 y = data[j, 1]
                 z = data[j, 2]
                 if (
-                    x >= box_min[0]
-                    and x <= box_max[0]
-                    and y >= box_min[1]
-                    and y <= box_max[1]
-                    and z >= box_min[2]
-                    and z <= box_max[2]
+                    x >= bmin0
+                    and x <= bmax0
+                    and y >= bmin1
+                    and y <= bmax1
+                    and z >= bmin2
+                    and z <= bmax2
                 ):
                     results[i] = True
                     break
+                if j > start_idx:
+                    px = data[j - 1, 0]
+                    py = data[j - 1, 1]
+                    pz = data[j - 1, 2]
+                    enter, leave = _clip_segment(
+                        px, py, pz, x - px, y - py, z - pz,
+                        bmin0, bmin1, bmin2, bmax0, bmax1, bmax2,
+                    )
+                    if enter <= leave:
+                        results[i] = True
+                        break
 
     @compiler.export(
         "check_oriented_box_chunk",
@@ -433,70 +643,40 @@ def register_streamline_kernels(compiler: CC) -> None:
             if end_idx <= start_idx:
                 continue
 
+            px = py = pz = 0.0
+            previous_valid = False
             found = False
-            for point_index in range(start_idx, end_idx):
-                inside = True
-                for axis in range(3):
-                    value = (
-                        data[point_index, 0] * R[0, axis]
-                        + data[point_index, 1] * R[1, axis]
-                        + data[point_index, 2] * R[2, axis]
-                        + T[axis]
-                    )
-                    if value < box_min[axis] or value > box_max[axis]:
-                        inside = False
-                        break
-                if inside:
+            for point in range(start_idx, end_idx):
+                x, y, z = data[point, 0], data[point, 1], data[point, 2]
+                cx = x * R[0, 0] + y * R[1, 0] + z * R[2, 0] + T[0]
+                cy = x * R[0, 1] + y * R[1, 1] + z * R[2, 1] + T[1]
+                cz = x * R[0, 2] + y * R[1, 2] + z * R[2, 2] + T[2]
+                if not (np.isfinite(cx) and np.isfinite(cy) and np.isfinite(cz)):
+                    previous_valid = False
+                    continue
+                if (box_min[0] <= cx <= box_max[0]
+                        and box_min[1] <= cy <= box_max[1]
+                        and box_min[2] <= cz <= box_max[2]):
                     found = True
                     break
-
-            if not found:
-                for point_index in range(start_idx, end_idx - 1):
-                    start = np.empty(3, dtype=np.float64)
-                    delta = np.empty(3, dtype=np.float64)
-                    for axis in range(3):
-                        first = (
-                            data[point_index, 0] * R[0, axis]
-                            + data[point_index, 1] * R[1, axis]
-                            + data[point_index, 2] * R[2, axis]
-                            + T[axis]
+                if previous_valid:
+                    dx, dy, dz = cx - px, cy - py, cz - pz
+                    enter, leave = _clip_oriented_axis(
+                        px, dx, box_min[0], box_max[0], 0.0, 1.0
+                    )
+                    if enter <= leave:
+                        enter, leave = _clip_oriented_axis(
+                            py, dy, box_min[1], box_max[1], enter, leave
                         )
-                        second = (
-                            data[point_index + 1, 0] * R[0, axis]
-                            + data[point_index + 1, 1] * R[1, axis]
-                            + data[point_index + 1, 2] * R[2, axis]
-                            + T[axis]
+                    if enter <= leave:
+                        enter, leave = _clip_oriented_axis(
+                            pz, dz, box_min[2], box_max[2], enter, leave
                         )
-                        start[axis] = first
-                        delta[axis] = second - first
-
-                    enter = 0.0
-                    leave = 1.0
-                    intersects = True
-                    for axis in range(3):
-                        if abs(delta[axis]) < 1e-15:
-                            if (
-                                start[axis] < box_min[axis]
-                                or start[axis] > box_max[axis]
-                            ):
-                                intersects = False
-                                break
-                        else:
-                            first = (box_min[axis] - start[axis]) / delta[axis]
-                            second = (box_max[axis] - start[axis]) / delta[axis]
-                            if first > second:
-                                first, second = second, first
-                            if first > enter:
-                                enter = first
-                            if second < leave:
-                                leave = second
-                            if enter > leave:
-                                intersects = False
-                                break
-                    if intersects:
+                    if enter <= leave:
                         found = True
                         break
-
+                px, py, pz = cx, cy, cz
+                previous_valid = True
             results[i] = found
 
     # -- Batch resampling -----------------------------------------------
@@ -587,6 +767,35 @@ def register_streamline_kernels(compiler: CC) -> None:
                 )
 
     @compiler.export(
+        "historical_mdf_row",
+        "void(float64[:,:,::1], int64, int64[::1], boolean, float64[::1])",
+    )
+    def historical_mdf_row(resampled, index, columns, sampled, row):
+        points = resampled.shape[1]
+        for k in range(len(row)):
+            other = columns[k] if sampled else k
+            if index == other:
+                row[k] = 0.0
+                continue
+            first, second = index, other
+            if not sampled and first > second:
+                first, second = second, first
+            direct = flipped = 0.0
+            for p in range(points):
+                dx = resampled[first, p, 0] - resampled[second, p, 0]
+                dy = resampled[first, p, 1] - resampled[second, p, 1]
+                dz = resampled[first, p, 2] - resampled[second, p, 2]
+                direct += np.sqrt(dx * dx + dy * dy + dz * dz)
+                q = points - 1 - p
+                dx = resampled[first, p, 0] - resampled[second, q, 0]
+                dy = resampled[first, p, 1] - resampled[second, q, 1]
+                dz = resampled[first, p, 2] - resampled[second, q, 2]
+                flipped += np.sqrt(dx * dx + dy * dy + dz * dz)
+            direct /= points
+            flipped /= points
+            row[k] = direct if direct < flipped else flipped
+
+    @compiler.export(
         "accumulate_mdf_totals_chunk",
         "void(float64[:,:,::1], float64[::1], int64, int64)",
     )
@@ -653,6 +862,13 @@ def register_streamline_kernels(compiler: CC) -> None:
             totals[i] = total
 
     # -- Endpoint labeling ----------------------------------------------
+    from .radial import compute_radial_labels_chunk
+
+    compiler.export(
+        "compute_radial_labels_chunk",
+        "void(float64[:,::1], float64[:,::1], float64[:,::1], float64[::1],"
+        " int32[:,:,::1], float64, boolean, int32[::1], int64, int64)",
+    )(compute_radial_labels_chunk)
 
     @compiler.export(
         "compute_labels_chunk",

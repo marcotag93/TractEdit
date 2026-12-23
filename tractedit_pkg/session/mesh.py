@@ -1,8 +1,8 @@
-"""Bounded surface and annotation records for session schemas 3 through 12."""
+"""Bounded surface and annotation records for session schemas 3 through 19."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 from uuid import UUID
 
 import numpy as np
@@ -55,6 +55,8 @@ class SessionMeshRecord(TypedDict):
     opacity: float
     color: tuple[float, float, float]
     texture: NotRequired[MeshTextureConfiguration]
+    cortical_overlay: NotRequired[str | np.ndarray]
+    cortical_overlay_info: NotRequired[dict[str, Any]]
     presentation: NotRequired[MeshMainPresentation | MeshPresentation]
     polylines: NotRequired[list[MeshPolyline]]
 
@@ -90,10 +92,37 @@ def validate_mesh_records(
     for record in records:
         if (
             not isinstance(record, dict)
-            or set(record) - {"texture", "presentation", "polylines", "parent_id"}
+            or set(record) - {
+                "texture",
+                "presentation",
+                "polylines",
+                "parent_id",
+                "cortical_overlay",
+                "cortical_overlay_info",
+            }
             != set(MESH_FIELDS)
         ):
             raise SessionError("Invalid mesh presentation fields")
+        if "cortical_overlay" in record:
+            if "texture" in record:
+                raise SessionError("Mesh cannot combine texture and cortical overlay")
+            from ..mesh_io.cortical_overlay import validate_overlay
+
+            try:
+                validate_overlay(record["cortical_overlay"])
+            except ValueError as error:
+                raise SessionError(str(error)) from error
+        if "cortical_overlay_info" in record:
+            if "cortical_overlay" not in record:
+                raise SessionError("Cortical overlay metadata requires a cortical overlay")
+            from ..mesh_io.cortical_overlay import validate_overlay_info
+
+            try:
+                validate_overlay_info(
+                    record["cortical_overlay_info"], record["cortical_overlay"]
+                )
+            except (ValueError, TypeError, OverflowError) as error:
+                raise SessionError(str(error)) from error
         if "polylines" in record:
             from ..mesh.polylines import validate_polylines
 
@@ -148,7 +177,7 @@ def validate_mesh_records(
         }:
             raise SessionError("Invalid mesh coordinate provenance")
         metadata = provenance["metadata"]
-        if not isinstance(metadata, dict) or set(metadata) != {
+        if not isinstance(metadata, dict) or set(metadata) - {"applied_affine"} != {
             "source",
             "declarations",
             "status",
@@ -167,6 +196,7 @@ def validate_mesh_records(
             expected_metadata = mesh_space_metadata(
                 metadata["source"],
                 None if metadata["status"] == "missing" else declarations,
+                applied_affine=metadata.get("applied_affine"),
             )
             coordinates = resolve_mesh_coordinates(
                 expected_metadata, provenance["choice"]
@@ -202,7 +232,7 @@ def validate_mesh_document(document: dict, schema: int | None = None) -> None:
         for line in record["polylines"]
     ] if isinstance(records, list) else []
     has_regions = any(isinstance(line, dict) and "region" in line for line in polylines)
-    if schema is not None and (schema == 12) != has_regions:
+    if schema is not None and schema <= 12 and (schema == 12) != has_regions:
         raise SessionError("Surface polygons require schema 12 and a mesh owner")
     if isinstance(state, dict) and isinstance(state.get("standalone_polylines"), list) and any(
         isinstance(line, dict) and "region" in line for line in (state.get("standalone_polylines") or [])
@@ -264,7 +294,7 @@ def validate_mesh_document(document: dict, schema: int | None = None) -> None:
         and key[1] not in ("surface", "texture", "edges", "vertices")
         for key in tree.get("components", {})
     )
-    final = schema in (6, 7, 8, 9, 10, 11, 12) or schema is None and (
+    final = schema is not None and schema >= 6 or schema is None and (
         final_presentation or final_tree
     )
     if schema == 5 and (final_presentation or final_tree):
@@ -475,6 +505,21 @@ def restored_mesh_layer(result: MeshLoadResult, record: SessionMeshRecord) -> Me
         raise SessionError("Mesh SPACE metadata does not match the saved source")
     for field in ("display_name", "visible", "opacity", "color"):
         layer[field] = record[field]
+    if "cortical_overlay" in record:
+        from ..mesh_io.cortical_overlay import (
+            copy_overlay_info,
+            validate_overlay_for_mesh,
+        )
+
+        overlay = record["cortical_overlay"]
+        overlay_info = record.get("cortical_overlay_info")
+        try:
+            validate_overlay_for_mesh(result["polydata"], overlay, overlay_info)
+        except (ValueError, TypeError, OverflowError) as error:
+            raise SessionError(str(error)) from error
+        layer["cortical_overlay"] = overlay
+        if overlay_info is not None:
+            layer["cortical_overlay_info"] = copy_overlay_info(overlay_info)
     if "polylines" in record:
         from copy import deepcopy
 

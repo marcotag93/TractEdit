@@ -4,7 +4,7 @@ build-backend = "poetry.core.masonry.api"
 
 [tool.poetry]
 name = "tractedit"
-version = "3.6.2"
+version = "3.8.0"
 description = "A Python-based interactive tool for virtual dissection and manual refinement of diffusion MRI tractography. Supports .trk, .tck, .trx, .vtk, .vtp formats."
 authors = [
     "Marco Tagliaferri <marco.tagliaferri@unitn.it>",
@@ -12,7 +12,7 @@ authors = [
 ]
 license = "MIT"
 readme = "README.md"
-homepage = "https://github.com/marcotag93/TractEdit"
+homepage = "https://tractedit.org"
 repository = "https://github.com/marcotag93/TractEdit"
 build = "_tractedit_build.py"
 classifiers = [
@@ -66,4 +66,7 @@ flake8 = "==7.3.0"
 tractedit = "main:main"
 
 [tool.poetry.urls]
-Bug-Tracker = "https://github.com/marcotag93/TractEdit/issues"
+Documentation = "https://tractedit.org"
+Changelog = "https://github.com/marcotag93/TractEdit/releases"
+Source = "https://github.com/marcotag93/TractEdit"
+"Bug Tracker" = "https://github.com/marcotag93/TractEdit/issues"

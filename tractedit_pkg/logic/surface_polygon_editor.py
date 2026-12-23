@@ -1,13 +1,17 @@
 """Mesh polygon drawing and paired annotation import/export."""
 
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import vtk
 from PyQt6.QtCore import QEventLoop, QTimer, Qt
 from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QProgressDialog
 
-from ..workers import CancellableWorkerThread, create_progress_dialog, run_modal_worker
+from ..workers import (
+    CancellableWorkerThread, create_progress_dialog, register_background_worker,
+    release_background_worker, run_modal_worker,
+)
 from ..file_dialogs import choose_input
 from ..mesh.polylines import protected_export_path, validated_style
 from ..render_batch import defer_render
@@ -57,18 +61,22 @@ class SurfacePolygonEditor:
         self.closed = False
         self.fill = None
         self.region = None
+        self.hover_pair = self.hover_steps = self.hover_points = None
         self.paths = {}
         self.closure_redo = []
 
-    def work(self, title, operation, *, commits_files=False, show_delay_ms=0):
+    def work(self, title, operation, *, commits_files=False, show_delay_ms=0, layer=None):
         if self.busy:
             raise ValueError("Another polygon operation is active")
         generation = self.generation
         job = _Job(operation)
+        job.layer = self.layer if layer is None else layer
         dialog = None
         timer = None
         self._active_job = job
         self.busy = True
+        register_background_worker(self.mw, "_polygon_thread", "_polygon_generation", job)
+        job.begin_result()
         try:
             if show_delay_ms > 0:
                 loop = QEventLoop()
@@ -106,6 +114,9 @@ class SurfacePolygonEditor:
                 raise job.error
             return job.value
         finally:
+            if job.isRunning():
+                job.cancel()
+                job.wait()
             if timer is not None:
                 timer.stop()
                 timer.deleteLater()
@@ -114,6 +125,16 @@ class SurfacePolygonEditor:
                 dialog.deleteLater()
             self._active_job = None
             self.busy = False
+            job.complete_result()
+            release_background_worker(self.mw, "_polygon_thread", job)
+
+    def stop_job(self, mesh_id=None):
+        job = self._active_job
+        if job is not None and (
+            mesh_id is None or (job.layer is not None and job.layer["id"] == mesh_id)
+        ):
+            job.cancel()
+            job.wait()
 
     def surface(self, layer):
         key = layer["id"]
@@ -121,6 +142,7 @@ class SurfacePolygonEditor:
             surface = self.work(
                 "Preparing original mesh topology...",
                 lambda check: load_surface(layer, check),
+                layer=layer,
                 show_delay_ms=PROGRESS_DELAY_MS,
             )
             if self.mw.mesh_layers.get(key) is not layer:
@@ -155,6 +177,7 @@ class SurfacePolygonEditor:
         self.closed = False
         self.region = None
         self.layer = None
+        self.hover_pair = self.hover_steps = self.hover_points = None
         self.paths.clear()
         self.closure_redo.clear()
 
@@ -173,6 +196,38 @@ class SurfacePolygonEditor:
                 )
             route.extend(self.paths[pair][1:])
         return route
+
+    def hover(self, point, cell):
+        anchors = self.mw.mesh_polyline_points
+        if self.closed or self.busy or point is None or not anchors:
+            self.hover_pair = self.hover_steps = self.hover_points = None
+            return None
+        surface = self.cache[self.layer["id"]]
+        if not 0 <= cell < len(surface.faces):
+            return None
+        ids = surface.faces[cell]
+        coords = ras_points(surface, ids, self.layer)
+        end = int(ids[np.linalg.norm(coords - point, axis=1).argmin()])
+        pair = anchors[-1], end
+        if pair != self.hover_pair:
+            self.hover_points = None
+            self.hover_pair = pair
+            self.hover_steps = surface.path_steps(*pair) if pair[0] != end else None
+        if self.hover_steps is None:
+            return self.hover_points
+        deadline = perf_counter() + 0.006
+        try:
+            for path in self.hover_steps:
+                if path is not None:
+                    self.hover_steps = None
+                    self.hover_points = ras_points(surface, path, self.layer)
+                    return self.hover_points
+                if perf_counter() >= deadline:
+                    self.manager._timer.start()
+                    break
+        except ValueError:
+            self.hover_steps = None
+        return None
 
     def click(self, point, cell):
         try:
@@ -317,7 +372,7 @@ class SurfacePolygonEditor:
         if not self.mw.mesh_layers:
             return None
         items = self.mw.data_tree_widget.selectedItems()
-        data = items[0].data(0, Qt.ItemDataRole.UserRole) if items else None
+        data = items[0].data(0, Qt.ItemDataRole.UserRole) if len(items) == 1 else None
         selected = data.get("id") if isinstance(data, dict) else None
         if selected in self.mw.mesh_layers:
             return selected
@@ -359,6 +414,7 @@ class SurfacePolygonEditor:
                         line, patch, surface, layer, check,
                         return_boundary=True, return_color=True,
                     ),
+                    layer=layer,
                     show_delay_ms=PROGRESS_DELAY_MS,
                 )
             else:
@@ -367,6 +423,7 @@ class SurfacePolygonEditor:
                     lambda check: read_pair(
                         line, patch, surface, layer, check, return_boundary=True,
                     ),
+                    layer=layer,
                     show_delay_ms=PROGRESS_DELAY_MS,
                 )
                 color = None
@@ -428,12 +485,14 @@ class SurfacePolygonEditor:
             self.work(
                 "Exporting surface territory...",
                 writer,
+                layer=layer,
                 commits_files=True,
                 show_delay_ms=PROGRESS_DELAY_MS,
             )
             self.mw.vtk_panel.update_status(
                 f"Surface polygon exported: {paths[0].name}, {paths[1].name}"
             )
+            return True
         except InterruptedError:
             return
         except (OSError, ValueError) as error:

@@ -4,6 +4,10 @@ if TYPE_CHECKING:
     from ..data_contracts import StreamlineLoadResult
 
 import os
+import struct
+import zipfile
+import zlib
+from nibabel.streamlines.tractogram_file import DataError, HeaderError
 import numpy as np
 import nibabel as nib
 import trx.trx_file_memmap as tbx
@@ -13,7 +17,7 @@ from contextlib import ExitStack
 from vtk.util import numpy_support
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import QProgressDialog
-from ..workers import CancellableWorkerThread
+from ..workers import CancellableWorkerThread, is_qt_deleted
 from ..ui.theme_manager import ThemeManager
 from ..file_dialogs import choose_input
 from ..utils import ColorMode
@@ -52,10 +56,17 @@ _BUNDLE_STATE_ATTRIBUTES = (
     "tractogram_reference_grid",
     "trx_file_reference",
     "scalar_data_per_point",
+    "sampled_scalar_names",
     "data_per_streamline",
     "active_scalar_name",
     "scalar_display",
     "manual_visible_indices",
+    "streamline_lengths_mm",
+    "length_bounds",
+    "authored_trx_groups",
+    "deleted_trx_groups",
+    "trx_group_filter",
+    "trx_group_filter_ids",
     "visible_indices",
     "_visibility_version",
     "_session_render_override",
@@ -70,9 +81,11 @@ _BUNDLE_STATE_ATTRIBUTES = (
     "unified_redo_stack",
     "current_color_mode",
     "_skip_user_disabled",
+    "_skip_user_override",
     "render_stride",
+    "render_skip_percent",
     "_last_visibility_version",
-    "_last_render_stride",
+    "_last_render_sampling",
     "_last_color_mode",
     "_last_active_scalar",
     "_last_tube_mode",
@@ -107,6 +120,13 @@ class StreamlineLoaderThread(CancellableWorkerThread):
         self.input_path = input_path
         self._trx_owner: Optional["tbx.TrxFile"] = None
         self._result_published = False
+        self._seed_association = True
+        self._source_association: Optional[Tuple[dict, str]] = None
+
+    def take_source_association(self) -> Optional[Tuple[dict, str]]:
+        """Transfer a verified source association to the GUI consumer."""
+        association, self._source_association = self._source_association, None
+        return association
 
     def take_trx_owner(
         self,
@@ -122,6 +142,7 @@ class StreamlineLoaderThread(CancellableWorkerThread):
     def discard_result(self, result: "StreamlineLoadResult") -> None:
         """Release resources held by an unpublished or rejected result."""
         self.complete_result()
+        self._source_association = None
         owner = self.take_trx_owner(result)
         if owner is not None:
             try:
@@ -132,6 +153,7 @@ class StreamlineLoaderThread(CancellableWorkerThread):
     def discard_pending_result(self) -> None:
         """Release an emitted TRX result that was never consumed."""
         self.complete_result()
+        self._source_association = None
         if self._trx_owner is not None:
             try:
                 self._trx_owner.close()
@@ -144,6 +166,14 @@ class StreamlineLoaderThread(CancellableWorkerThread):
             _, ext = os.path.splitext(self.input_path)
             ext = ext.lower()
             results = {"path": self.input_path, "ext": ext}
+            before_stamp = None
+            if self._seed_association:
+                from ..session.io import source_stamp
+
+                try:
+                    before_stamp = source_stamp(self.input_path)
+                except OSError:
+                    before_stamp = None
 
             if ext in (".trk", ".tck"):
                 self.progress.emit(20, f"Reading {ext[1:].upper()} file...")
@@ -361,6 +391,27 @@ class StreamlineLoaderThread(CancellableWorkerThread):
             )
             results["reference_grid"] = reference_grid
 
+            if self._seed_association and before_stamp is not None:
+                from ..session.io import SessionCancelled
+                from ..session.state import (
+                    build_source_association,
+                    source_values_from_payload,
+                )
+
+                try:
+                    self._source_association = build_source_association(
+                        self.input_path,
+                        source_values_from_payload("tractogram", results),
+                        before_stamp=before_stamp,
+                        cancelled=self._cancelled.is_set,
+                    )
+                except SessionCancelled:
+                    return
+                except Exception:
+                    self._source_association = None
+            if self.is_cancelled:
+                return
+
             # Emit 99 % (not 100 %) so that QProgressDialog's autoClose does
             # not fire here.  The dialog will be closed by on_finished() only
             # after the actor build and first VTK render have completed.
@@ -369,7 +420,8 @@ class StreamlineLoaderThread(CancellableWorkerThread):
             self._result_pending = True
             self.finished.emit(results)
 
-        except (OSError, ValueError, TypeError, IndexError, MemoryError) as e:
+        except (OSError, ValueError, TypeError, IndexError, MemoryError,
+                HeaderError, DataError, EOFError, struct.error, zlib.error) as e:
             self._result_pending = True
             self.error.emit(str(e))
         finally:
@@ -450,6 +502,9 @@ def load_streamlines_file(
 
     def on_error(msg):
         nonlocal completed
+        if is_qt_deleted(main_window):
+            loader_thread.complete_result()
+            return
         if not file_io._worker_is_current(
             main_window,
             "_loader_thread",
@@ -457,7 +512,8 @@ def load_streamlines_file(
             loader_thread,
             generation,
         ):
-            progress.close()
+            if not is_qt_deleted(progress):
+                progress.close()
             loader_thread.complete_result()
             file_io._release_finished_worker(main_window, "_loader_thread", loader_thread)
             return
@@ -470,6 +526,9 @@ def load_streamlines_file(
 
     def on_finished(data: "StreamlineLoadResult") -> None:
         nonlocal completed
+        if is_qt_deleted(main_window):
+            loader_thread.discard_result(data)
+            return
         if completed or not file_io._worker_is_current(
             main_window,
             "_loader_thread",
@@ -477,7 +536,8 @@ def load_streamlines_file(
             loader_thread,
             generation,
         ):
-            progress.close()
+            if not is_qt_deleted(progress):
+                progress.close()
             loader_thread.discard_result(data)
             file_io._release_finished_worker(main_window, "_loader_thread", loader_thread)
             return
@@ -485,6 +545,8 @@ def load_streamlines_file(
         completed = True
         loader_thread.begin_result()
         new_trx_owner = loader_thread.take_trx_owner(data)
+        take_association = getattr(loader_thread, "take_source_association", None)
+        source_association = take_association() if callable(take_association) else None
         streamlines = data.get("streamlines")
         if streamlines is None or len(streamlines) == 0:
             if new_trx_owner is not None:
@@ -510,6 +572,7 @@ def load_streamlines_file(
         for action_name in (
             "color_default_action",
             "color_orientation_action",
+            "color_local_tangent_action",
             "color_scalar_action",
         ):
             action = getattr(main_window, action_name, None)
@@ -529,6 +592,8 @@ def load_streamlines_file(
             main_window.vtk_panel.stage_bundle_scene(scene_rollback)
             # Apply Data to MainWindow
             main_window.tractogram_data = streamlines
+            main_window.streamline_lengths_mm = None
+            main_window.length_bounds = None
             main_window._tractogram_data_version = (
                 getattr(main_window, "_tractogram_data_version", 0) + 1
             )
@@ -541,7 +606,12 @@ def load_streamlines_file(
             main_window.tractogram_reference_grid = data.get("reference_grid")
 
             main_window.trx_file_reference = new_trx_owner
+            main_window.authored_trx_groups = {}
+            main_window.deleted_trx_groups = set()
+            main_window.trx_group_filter = ()
+            main_window.trx_group_filter_ids = set()
             main_window.scalar_data_per_point = data["scalars"]
+            main_window.sampled_scalar_names = set()
             main_window.data_per_streamline = data["data_per_streamline"]
             main_window.active_scalar_name = data["active_scalar"]
             main_window.scalar_display = None
@@ -575,6 +645,8 @@ def load_streamlines_file(
             if hasattr(main_window, "_auto_calculate_skip_level"):
                 # Reset user override so auto-calc works for the new bundle
                 main_window._skip_user_disabled = False
+                if hasattr(main_window, "_skip_user_override"):
+                    main_window._skip_user_override = False
                 main_window._auto_calculate_skip_level(update_actor=False)
             if loader_thread.is_cancelled:
                 raise RuntimeError("Bundle load cancelled.")
@@ -679,6 +751,30 @@ def load_streamlines_file(
                 file_io._release_finished_worker(main_window, "_loader_thread", loader_thread)
 
         if committed:
+            assoc_cache = getattr(main_window, "_session_source_associations", None)
+            if isinstance(assoc_cache, dict):
+                if source_association is not None:
+                    assoc_cache["tractogram"] = source_association
+                else:
+                    assoc_cache.pop("tractogram", None)
+            if data.get("path"):
+                add_recent = getattr(main_window, "_add_recent_file", None)
+                if callable(add_recent):
+                    add_recent(data["path"])
+            if getattr(main_window, "session_path", None):
+                mark_dirty = getattr(main_window, "_mark_dirty", None)
+                if callable(mark_dirty):
+                    mark_dirty()
+            length_worker = getattr(main_window, "_length_worker", None)
+            if (
+                length_worker is not None
+                and getattr(length_worker, "tractogram_version", None)
+                != main_window._tractogram_data_version
+            ):
+                length_worker.cancel()
+            roi_manager = getattr(main_window, "roi_manager", None)
+            if roi_manager is not None:
+                roi_manager._length_filter_cache = None
             if previous_trx_owner is not new_trx_owner:
                 try:
                     file_io._retire_trx_owner(main_window, previous_trx_owner)
@@ -702,6 +798,8 @@ def load_streamlines_file(
                 logger.warning("Failed to reset the previous bundle controls.")
 
     def on_done():
+        if is_qt_deleted(main_window):
+            return
         file_io._release_finished_worker(main_window, "_loader_thread", loader_thread)
 
     # Connect Signals
@@ -841,14 +939,101 @@ def _get_save_path_and_extension(
     return output_path, output_ext
 
 
-def _prepare_tractogram_and_affine(main_window: Any) -> nib.streamlines.Tractogram:
+def _subset_array_sequence(
+    sequence: nib.streamlines.ArraySequence,
+    indices_array: np.ndarray,
+) -> nib.streamlines.ArraySequence:
+    """Extract a packed ArraySequence subset without Python per-streamline loops."""
+    count = len(indices_array)
+    if count == 0:
+        return nib.streamlines.ArraySequence()
+    all_offsets = np.asarray(sequence._offsets, dtype=np.int64)
+    all_lengths = np.asarray(sequence._lengths, dtype=np.int64)
+    data = sequence._data
+    if (
+        count == len(sequence)
+        and indices_array[0] == 0
+        and indices_array[-1] == count - 1
+        and (count == 1 or bool(np.all(np.diff(indices_array) == 1)))
+        and all_offsets[0] == 0
+        and int(all_offsets[-1] + all_lengths[-1]) == len(data)
+        and (
+            count == 1
+            or bool(np.all(all_offsets[1:] == all_offsets[:-1] + all_lengths[:-1]))
+        )
+    ):
+        # Shallow view preserves packed storage without mutating the source container.
+        shallow = nib.streamlines.ArraySequence()
+        shallow._data = data
+        shallow._offsets = sequence._offsets
+        shallow._lengths = sequence._lengths
+        return shallow
+    starts = all_offsets[indices_array]
+    sub_lengths = all_lengths[indices_array]
+    new_offsets = np.empty(count, dtype=np.intp)
+    new_offsets[0] = 0
+    if count > 1:
+        np.cumsum(sub_lengths[:-1], dtype=np.intp, out=new_offsets[1:])
+    total_rows = int(new_offsets[-1] + sub_lengths[-1])
+    if total_rows == 0:
+        result = nib.streamlines.ArraySequence()
+        result._data = np.empty((0,) + data.shape[1:], dtype=data.dtype)
+        result._offsets = new_offsets
+        result._lengths = sub_lengths.astype(np.intp, copy=True)
+        return result
+    nonzero = sub_lengths > 0
+    g_starts = starts[nonzero]
+    g_lengths = sub_lengths[nonzero]
+    if len(g_starts) == 1 or bool(
+        np.all(g_starts[1:] == g_starts[:-1] + g_lengths[:-1])
+    ):
+        span_start = int(g_starts[0])
+        new_data = np.ascontiguousarray(data[span_start : span_start + total_rows])
+    else:
+        new_data = np.empty((total_rows,) + data.shape[1:], dtype=data.dtype)
+        cum_offsets = np.empty(len(g_lengths) + 1, dtype=np.int64)
+        cum_offsets[0] = 0
+        np.cumsum(g_lengths, out=cum_offsets[1:])
+        chunk_size = 262_144
+        for first in range(0, total_rows, chunk_size):
+            stop = min(first + chunk_size, total_rows)
+            line = int(cum_offsets.searchsorted(first, side="right")) - 1
+            end = int(cum_offsets.searchsorted(stop))
+            steps = np.ones(stop - first, dtype=np.int64)
+            steps[0] = g_starts[line] + first - cum_offsets[line]
+            boundaries = cum_offsets[line + 1 : end] - first
+            steps[boundaries] = (
+                g_starts[line + 1 : end]
+                - g_starts[line : end - 1]
+                - g_lengths[line : end - 1]
+                + 1
+            )
+            np.cumsum(steps, out=steps)
+            new_data[first:stop] = data[steps]
+    result = nib.streamlines.ArraySequence()
+    result._data = new_data
+    result._offsets = new_offsets
+    result._lengths = sub_lengths.astype(np.intp, copy=True)
+    return result
+
+
+def _prepare_tractogram_and_affine(main_window: Any, indices=None) -> nib.streamlines.Tractogram:
     """Prepares the Tractogram object and validates the affine matrix."""
     tractogram = main_window.tractogram_data
-    indices_to_save = sorted(main_window.visible_indices)
+    indices_to_save = sorted(main_window.visible_indices if indices is None else indices)
     indices_array = np.asarray(indices_to_save, dtype=np.intp)
     streamline_count = len(tractogram)
 
-    streamlines_to_save = [tractogram[index] for index in indices_to_save]
+    if isinstance(tractogram, nib.streamlines.ArraySequence):
+        streamlines_to_save = _subset_array_sequence(tractogram, indices_array)
+        expected_lengths = np.asarray(streamlines_to_save._lengths, dtype=np.int64)
+    else:
+        streamlines_to_save = [tractogram[index] for index in indices_to_save]
+        expected_lengths = np.fromiter(
+            (len(s) for s in streamlines_to_save),
+            dtype=np.int64,
+            count=len(streamlines_to_save),
+        )
 
     affine_matrix = main_window.original_trk_affine
 
@@ -864,17 +1049,31 @@ def _prepare_tractogram_and_affine(main_window: Any) -> nib.streamlines.Tractogr
                     f"Per-point metadata field '{key}' has "
                     f"{len(scalar_sequence)} items; expected {streamline_count}."
                 )
-            selected_scalars = [scalar_sequence[index] for index in indices_to_save]
-            if any(
-                len(values) != len(streamline)
-                for values, streamline in zip(
-                    selected_scalars, streamlines_to_save, strict=True
+            if isinstance(scalar_sequence, nib.streamlines.ArraySequence):
+                scalar_lengths = np.asarray(
+                    scalar_sequence._lengths, dtype=np.int64
+                )[indices_array]
+                if not np.array_equal(scalar_lengths, expected_lengths):
+                    raise ValueError(
+                        f"Per-point metadata field '{key}' does not match point counts."
+                    )
+                data_per_point_to_save[key] = _subset_array_sequence(
+                    scalar_sequence, indices_array
                 )
-            ):
-                raise ValueError(
-                    f"Per-point metadata field '{key}' does not match point counts."
-                )
-            data_per_point_to_save[key] = selected_scalars
+            else:
+                selected_scalars = [
+                    scalar_sequence[index] for index in indices_to_save
+                ]
+                if any(
+                    len(values) != int(length)
+                    for values, length in zip(
+                        selected_scalars, expected_lengths, strict=True
+                    )
+                ):
+                    raise ValueError(
+                        f"Per-point metadata field '{key}' does not match point counts."
+                    )
+                data_per_point_to_save[key] = selected_scalars
 
     data_per_streamline_to_save = {}
     source_data_per_streamline = getattr(main_window, "data_per_streamline", None)
@@ -899,7 +1098,7 @@ def _prepare_tractogram_and_affine(main_window: Any) -> nib.streamlines.Tractogr
     return new_tractogram
 
 
-def save_streamlines_file(main_window: Any) -> None:
+def save_streamlines_file(main_window: Any, *, selected_only: bool = False) -> None:
     """
     Saves the current streamlines to a trk, tck, or trx file.
     """
@@ -909,15 +1108,33 @@ def save_streamlines_file(main_window: Any) -> None:
     if not _validate_save_prerequisites(main_window):
         return
 
+    owner = main_window.tractogram_data
+    indices = (
+        main_window.visible_indices.intersection(main_window.selected_streamline_indices)
+        if selected_only else main_window.visible_indices
+    )
+    if selected_only and not indices:
+        status_updater("No streamlines to save.")
+        return
+
     # Get Output Path
     output_path, output_ext = file_io._get_save_path_and_extension(main_window)
     if not output_path:
         status_updater("Save cancelled.")
         return
+    if main_window.tractogram_data is not owner:
+        status_updater("Save cancelled because the tractogram changed.")
+        return
 
     trx_source = main_window.trx_file_reference
-    source_groups = getattr(trx_source, "groups", None)
-    source_data_per_group = getattr(trx_source, "data_per_group", None)
+    from ..trx_groups import group_data_for_window, groups_for_window
+
+    source_groups = groups_for_window(main_window)
+    source_data_per_group = group_data_for_window(main_window)
+    authored_groups = vars(main_window).get("authored_trx_groups")
+    deleted_groups = vars(main_window).get("deleted_trx_groups")
+    authored_groups = authored_groups.copy() if authored_groups else None
+    deleted_groups = deleted_groups.copy() if deleted_groups else None
     try:
         ensure_metadata_supported(
             output_ext,
@@ -933,9 +1150,12 @@ def save_streamlines_file(main_window: Any) -> None:
 
     # Prepare Data
     status_updater(
-        f"Saving {len(main_window.visible_indices)} streamlines to: {os.path.basename(output_path)}..."
+        f"Saving {len(indices)} streamlines to: {os.path.basename(output_path)}..."
     )
     file_io.QApplication.processEvents()  # UI update
+    if main_window.tractogram_data is not owner:
+        status_updater("Save cancelled because the tractogram changed.")
+        return
 
     # ------------------------------------------------------------------
     # Phase 2: TRX-native fast path
@@ -944,13 +1164,22 @@ def save_streamlines_file(main_window: Any) -> None:
         try:
             success_msg = _save_trx_native(
                 trx_source=trx_source,
-                visible_indices=main_window.visible_indices,
+                sampled_maps={
+                    name: main_window.scalar_data_per_point[name]
+                    for name in getattr(main_window, "sampled_scalar_names", ())
+                },
+                authored_groups=authored_groups,
+                deleted_groups=deleted_groups,
+                visible_indices=indices,
                 bboxes=main_window.streamline_bboxes,
                 output_path=output_path,
             )
             status_updater(success_msg)
             return
-        except (OSError, ValueError, TypeError, IndexError, KeyError) as e:
+        except (
+            OSError, ValueError, TypeError, IndexError, KeyError,
+            MemoryError, RuntimeError, zipfile.BadZipFile,
+        ) as e:
             logger.warning(
                 "TRX native save failed, falling back to generic path: %s",
                 e,
@@ -965,7 +1194,7 @@ def save_streamlines_file(main_window: Any) -> None:
                 return
 
     try:
-        tractogram = _prepare_tractogram_and_affine(main_window)
+        tractogram = _prepare_tractogram_and_affine(main_window, indices)
         reference_grid = _main_window_reference_grid(main_window)
 
         header_to_save: Dict[str, Any] = {}
@@ -1007,11 +1236,11 @@ def save_streamlines_file(main_window: Any) -> None:
             header_to_save,
             output_path,
             output_ext,
-            bboxes_to_embed=_extract_visible_bboxes(main_window),
+            bboxes_to_embed=_extract_visible_bboxes(main_window, indices),
         )
         status_updater(success_msg)
 
-    except (OSError, ValueError, TypeError) as e:
+    except (OSError, ValueError, TypeError, MemoryError) as e:
         logger.error(f"Error during file saving:\nType: {type(e).__name__}\nError: {e}")
         error_msg = (
             f"Error saving file:\n{type(e).__name__}: {e}\n\nCheck console for details."

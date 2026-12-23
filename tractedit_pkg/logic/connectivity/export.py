@@ -10,6 +10,7 @@ from typing import Optional, Dict, List, Any
 import numpy as np
 import nibabel as nib
 
+from ...file_dialogs import nifti_save_path
 from ...reference_grid import mask_image
 from .. import connectivity
 
@@ -21,6 +22,7 @@ def _create_connectivity_visualization(
     label_names: List[str],
     output_path: str,
     title: str = "Structural Connectivity Matrix",
+    statistic: str = "Number of Streamlines",
 ) -> bool:
     """
     Creates a heatmap visualization of the connectivity matrix.
@@ -77,7 +79,7 @@ def _create_connectivity_visualization(
 
         # Add colorbar
         cbar = plt.colorbar(im, ax=ax, shrink=0.8)
-        cbar.set_label("Number of Streamlines", fontsize=10)
+        cbar.set_label(statistic, fontsize=10)
 
         # Set axis labels
         ax.set_xticks(np.arange(n_regions))
@@ -154,6 +156,7 @@ class ConnectivityExportMixin:
             default_name,
             "NIfTI Files (*.nii *.nii.gz)",
         )
+        save_path = nifti_save_path(save_path, mw)
 
         if not save_path:
             return False
@@ -237,6 +240,8 @@ class ConnectivityExportMixin:
                         "n_streamlines": result["n_streamlines"],
                         "n_regions": result["n_regions"],
                     }
+                    if "statistic" in result:
+                        metadata.update({k: result[k] for k in ("statistic", "radius_mm", "excluded_labels")})
                     with open(
                         staged[Path(metadata_path)], "w", encoding="utf-8"
                     ) as file:
@@ -253,6 +258,7 @@ class ConnectivityExportMixin:
                     label_names,
                     str(staged[Path(png_path)]),
                     title=f"Connectivity Matrix ({result['n_regions']} regions)",
+                    **({"statistic": result["statistic"]} if "statistic" in result else {}),
                 ):
                     raise OSError("Failed to create connectivity visualization.")
 

@@ -37,6 +37,8 @@ class MeshTextureLoaderThread(MeshLoaderThread):
         self.saved = None
         self.image_overrides: dict[str, str] = {}
         self.refresh = False
+        self.after_reload = None
+        self.reload_succeeded = False
         self._texture_result: MeshTexturePreparation | None = None
 
     def take_texture_result(self) -> MeshTexturePreparation | None:
@@ -147,7 +149,6 @@ class MeshTextureController:
         return surface_enabled, checked, text, message
 
     def _texture_material_names(self, layer: MeshLayer) -> list[str]:
-        manager = self.manager
         source = layer["polydata"]
         names = source.GetFieldData().GetAbstractArray("MaterialNames")
         if names is None or not names.IsA("vtkStringArray"):
@@ -189,7 +190,7 @@ class MeshTextureController:
             return
         if mesh_id is None:
             items = manager.mw.data_tree_widget.selectedItems()
-            data = items[0].data(0, Qt.ItemDataRole.UserRole) if items else None
+            data = items[0].data(0, Qt.ItemDataRole.UserRole) if len(items) == 1 else None
             selected = data.get("id") if isinstance(data, dict) else None
             if selected is not None and manager.can_load_texture(selected):
                 mesh_id = selected
@@ -276,6 +277,7 @@ class MeshTextureController:
         if worker.progress_dialog is not None:
             return
         dialog = mesh_manager.QProgressDialog("Preparing texture...", "Cancel", 0, 0, manager.mw)
+        dialog.setWindowTitle("TractEdit")
         dialog.setWindowModality(Qt.WindowModality.NonModal)
         dialog.setMinimumDuration(0)
         dialog.setAutoClose(False)
@@ -516,9 +518,17 @@ class MeshTextureController:
                 _texture_message(f"No usable diffuse image was found. {detail}"),
             )
         previous_state = manager._texture_states.get(mesh_id, "unloaded")
+        previous_overlay_mapper = None
+        mesh_actors = getattr(manager.mw.vtk_panel, "mesh_actors", None)
+        mesh_actor = mesh_actors.get(mesh_id) if isinstance(mesh_actors, dict) else None
         manager._texture_states[mesh_id] = "ready"
         manager.mw._mesh_commit_active = True
         try:
+            if "cortical_overlay" in worker.layer and mesh_actor is not None:
+                from ...mesh_io.cortical_overlay import overlay_mapper
+
+                previous_overlay_mapper = mesh_actor.GetMapper()
+                mesh_actor.SetMapper(overlay_mapper(worker.layer["polydata"], None))
             with manager._texture_cache.transaction():
                 evicted = manager._texture_cache.store(mesh_id, result, active=enabled)
                 if enabled:
@@ -536,9 +546,27 @@ class MeshTextureController:
                     manager._texture_cache.set_presentation_bytes(mesh_id, 0)
             for evicted_id in evicted:
                 manager.mw.vtk_panel.discard_mesh_texture(evicted_id)
+            worker.layer.pop("cortical_overlay", None)
+            worker.layer.pop("cortical_overlay_info", None)
             worker.layer["texture"] = configuration
             worker.layer["texture_assets"] = assets
+            if previous_overlay_mapper is not None:
+                from vtkmodules.vtkCommonCore import vtkWindow
+
+                window = getattr(manager.mw.vtk_panel, "render_window", None)
+                if isinstance(window, vtkWindow):
+                    previous_overlay_mapper.ReleaseGraphicsResources(window)
+                previous_overlay_mapper.RemoveAllInputs()
+                mark_dirty = getattr(manager.mw, "_mark_dirty", None)
+                if callable(mark_dirty):
+                    mark_dirty()
+                if not enabled:
+                    render = getattr(manager.mw.vtk_panel, "_render_all", None)
+                    if callable(render):
+                        render()
         except Exception:
+            if previous_overlay_mapper is not None and mesh_actor is not None:
+                mesh_actor.SetMapper(previous_overlay_mapper)
             manager._texture_states[mesh_id] = previous_state
             raise
         finally:
@@ -572,8 +600,18 @@ class MeshTextureController:
             manager._texture_cache.set_active(
                 mesh_id, manager.mw.vtk_panel.mesh_texture_enabled(mesh_id)
             )
+        continuation = getattr(worker, "after_reload", None)
+        worker.after_reload = None
+        retry = manager._pending_texture
+        current = continuation is not None and manager._texture_current(worker)
         file_io._release_finished_worker(manager.mw, "_mesh_texture_thread", worker)
         manager._start_pending_texture()
+        if continuation is not None and current:
+            following = manager.mw._mesh_texture_thread
+            if retry is not None and following is not None and following.layer is worker.layer:
+                following.after_reload = continuation
+            elif worker.reload_succeeded and following is None:
+                continuation()
 
     def _on_texture_result(self) -> None:
         manager = self.manager
@@ -586,6 +624,7 @@ class MeshTextureController:
                 if manager._resolve_texture_requests(worker, result):
                     return
                 manager._publish_texture(worker, result)
+                worker.reload_succeeded = True
                 key = worker.layer["id"]
                 public_request = key in manager._texture_requested
                 manager._texture_requested.discard(key)

@@ -1,8 +1,6 @@
 """Closed territories on the original triangulated mesh."""
 
 from hashlib import sha256
-from heapq import heappop, heappush
-from math import sqrt
 from pathlib import Path
 
 import numpy as np
@@ -113,7 +111,7 @@ def _ply_geometry(stream, faces, check):
     return points, corner_uv
 
 
-def load_surface(layer, check):
+def load_surface(layer, check, *, verified_digest: str | None = None):
     from vtk.util.numpy_support import vtk_to_numpy
     from ..session.io import source_stamp
     from ..session.mesh import mesh_attribute_values
@@ -124,15 +122,46 @@ def load_surface(layer, check):
     if layer.get("source_stamp", stamp) != stamp:
         raise ValueError("Mesh source changed since loading")
     mesh = layer["polydata"]
-    with path.open("rb") as stream:
-        digest = sha256()
-        uv = corners = corner_uv = None
-        if path.suffix.lower() == ".obj":
+    uv = corners = corner_uv = None
+    suffix = path.suffix.lower()
+    if suffix == ".obj":
+        with path.open("rb") as stream:
+            digest = sha256()
             vertices, faces, uv, corners = _obj(stream, check, update_digest=digest.update)
             fingerprint = digest.hexdigest()
             if layer.get("source_sha256", fingerprint) != fingerprint:
                 raise ValueError("Mesh source changed since loading")
-        else:
+    elif verified_digest is not None:
+        fingerprint = verified_digest
+        if layer.get("source_sha256", fingerprint) != fingerprint:
+            raise ValueError("Mesh source changed since loading")
+        current = mesh
+        cells = mesh.GetPolys()
+        if mesh.GetNumberOfCells() != mesh.GetNumberOfPolys() or not np.all(
+            np.diff(vtk_to_numpy(cells.GetOffsetsArray())) == 3
+        ):
+            raise ValueError("Surface polygons require original triangles")
+        faces = vtk_to_numpy(cells.GetConnectivityArray()).reshape(-1, 3)
+        display = vtk_to_numpy(mesh.GetPoints().GetData())
+        vertices = display
+        if suffix == ".ply":
+            with path.open("rb") as stream:
+                vertices, corner_uv = _ply_geometry(stream, faces, check)
+        if len(vertices) != len(display) or not np.array_equal(
+            vertices.astype(display.dtype), display
+        ):
+            raise ValueError("Cannot verify the original vertex order")
+        texcoords = current.GetPointData().GetTCoords()
+        if (
+            corner_uv is None and texcoords
+            and current.GetCellData().GetArray("original_corner_uv") is None
+            and texcoords.GetNumberOfComponents() == 2
+        ):
+            uv = vtk_to_numpy(texcoords).copy()
+            corners = faces
+    else:
+        with path.open("rb") as stream:
+            digest = sha256()
             while block := stream.read(1024 * 1024):
                 check()
                 digest.update(block)
@@ -164,7 +193,7 @@ def load_surface(layer, check):
             faces = vtk_to_numpy(cells.GetConnectivityArray()).reshape(-1, 3)
             display = vtk_to_numpy(mesh.GetPoints().GetData())
             vertices = display
-            if path.suffix.lower() == ".ply":
+            if suffix == ".ply":
                 vertices, corner_uv = _ply_geometry(stream, faces, check)
             if len(vertices) != len(display) or not np.array_equal(
                 vertices.astype(display.dtype), display
@@ -232,12 +261,21 @@ class Surface:
         self.face_edges = inverse.reshape(-1, 3)
         self.owners = np.argsort(inverse, kind="stable") // 3
         self.offsets = np.r_[0, np.cumsum(counts)]
-        a, b = self.edges.T
-        distance = np.linalg.norm(self.vertices[a] - self.vertices[b], axis=1)
-        self.graph = coo_matrix(
-            (np.tile(distance, 2), (np.r_[a, b], np.r_[b, a])),
-            shape=(len(vertices), len(vertices)),
-        ).tocsr()
+        self._graph = None
+
+    @property
+    def graph(self):
+        if self._graph is None:
+            a, b = self.edges.T
+            distance = np.linalg.norm(self.vertices[a] - self.vertices[b], axis=1)
+            graph = coo_matrix(
+                (np.tile(distance, 2), (np.r_[a, b], np.r_[b, a])),
+                shape=(len(self.vertices), len(self.vertices)),
+            ).tocsr()
+            graph.indptr = graph.indptr.astype(np.int64, copy=False)
+            graph.indices = graph.indices.astype(np.int64, copy=False)
+            self._graph = graph
+        return self._graph
 
     def corner_attributes(self, faces):
         attributes = {key: data[faces] for key, data in self.face_attributes.items()}
@@ -252,38 +290,41 @@ class Surface:
         return attributes
 
     def path(self, start, end, check=None):
+        for route in self.path_steps(start, end):
+            if check:
+                check()
+            if route is not None:
+                return route
+
+    def path_steps(self, start, end):
+        """Yield between native work blocks so cursor motion can supersede a search."""
         if start == end:
             raise ValueError("Choose a different vertex")
-        vertices = self.vertices
-        tx, ty, tz = float(vertices[end, 0]), float(vertices[end, 1]), float(vertices[end, 2])
-        graph = self.graph
-        indptr, indices, data = graph.indptr, graph.indices, graph.data
-        queue = [(0.0, 0.0, start)]
-        distance = {start: 0.0}
-        parent = {}
-        visited = 0
-        while queue:
-            _, cost, vertex = heappop(queue)
-            if cost != distance[vertex]:
-                continue
-            if vertex == end:
-                route = [end]
-                while route[-1] != start:
-                    route.append(parent[route[-1]])
-                return route[::-1]
-            if check and visited % 128 == 0:
-                check()
-            visited += 1
-            for i in range(indptr[vertex], indptr[vertex + 1]):
-                neighbor = int(indices[i])
-                candidate = cost + float(data[i])
-                if candidate < distance.get(neighbor, float("inf")):
-                    distance[neighbor] = candidate
-                    parent[neighbor] = vertex
-                    dx = float(vertices[neighbor, 0]) - tx
-                    dy = float(vertices[neighbor, 1]) - ty
-                    dz = float(vertices[neighbor, 2]) - tz
-                    heappush(queue, (candidate + sqrt(dx * dx + dy * dy + dz * dz), candidate, neighbor))
+        from .._numba_aot import astar_step
+
+        n = len(self.vertices)
+        if not (0 <= start < n and 0 <= end < n):
+            raise ValueError("Invalid source vertex ID")
+        costs = np.full(n, np.inf)
+        estimates = np.empty(n)
+        parents = np.empty(n, dtype=np.int64)
+        positions = np.full(n, -1, dtype=np.int64)
+        heap = np.empty(n, dtype=np.int64)
+        costs[start] = estimates[start] = 0
+        positions[start], heap[0] = 0, start
+        size = 1
+        while size > 0:
+            yield None
+            size = astar_step(
+                self.vertices, self.graph.indptr, self.graph.indices, self.graph.data,
+                end, costs, estimates, parents, heap, positions, size, 1024,
+            )
+        if size < 0:
+            route = [end]
+            while route[-1] != start:
+                route.append(int(parents[route[-1]]))
+            yield route[::-1]
+            return
         raise ValueError("Points are on disconnected surfaces")
 
     def boundary(self, ids):

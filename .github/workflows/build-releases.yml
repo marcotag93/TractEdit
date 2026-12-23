@@ -434,10 +434,16 @@ jobs:
           pip install poetry==2.2.1
 
       - name: Install Python dependencies
-        if: steps.check.outputs.should_build == 'true' && matrix.target != 'appimage'
+        if: steps.check.outputs.should_build == 'true' && matrix.target != 'appimage' && runner.os != 'Windows'
         run: |
           poetry install --with build --no-interaction --no-root
           poetry run pip install pyinstaller==6.16.0 pyinstaller-hooks-contrib==2025.9
+
+      - name: Install Windows Python build dependencies
+        if: steps.check.outputs.should_build == 'true' && runner.os == 'Windows'
+        run: |
+          poetry install --with build --no-interaction --no-root
+          poetry run pip install pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.10
 
       - name: Install AppImage Python build tools and locked dependencies
         if: steps.check.outputs.should_build == 'true' && matrix.target == 'appimage'
@@ -783,12 +789,44 @@ jobs:
         if: steps.check.outputs.should_build == 'true' && matrix.target == 'exe'
         shell: pwsh
         run: |
-          Compress-Archive -Path dist\TractEdit -DestinationPath "TractEdit-${{ steps.version.outputs.VERSION }}-windows-x64.zip"
+          Compress-Archive -Path dist\TractEdit -DestinationPath "TractEdit-${{ steps.version.outputs.VERSION }}-windows-x64-portable.zip"
+
+      - name: Build Windows Inno Setup installer
+        if: steps.check.outputs.should_build == 'true' && matrix.target == 'exe'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            & .\.github\scripts\windows\build-installer.ps1 -CheckIsccOnly
+          } catch {
+            Write-Host "Inno Setup 6.3+ not detected ($($_.Exception.Message)); installing pinned innosetup 6.4.3 via Chocolatey..."
+            choco install innosetup --version=6.4.3 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & .\.github\scripts\windows\build-installer.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # ========== Packaged Artifact Verification ==========
       - name: Verify DMG artifact
         if: steps.check.outputs.should_build == 'true' && matrix.target == 'dmg'
-        run: hdiutil verify "TractEdit-${{ steps.version.outputs.VERSION }}-macos-arm64.dmg"
+        env:
+          DMG_VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          set -euo pipefail
+          dmg="TractEdit-${DMG_VERSION}-macos-arm64.dmg"
+          hdiutil verify "$dmg"
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          dmg = Path(f"TractEdit-{os.environ['DMG_VERSION']}-macos-arm64.dmg")
+          with dmg.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          Path(f"{dmg.name}.sha256").write_text(
+              f"{digest}  {dmg.name}\n", encoding="utf-8"
+          )
+          PY
 
       - name: Smoke-test AppImage artifact
         if: steps.check.outputs.should_build == 'true' && matrix.target == 'appimage'
@@ -839,22 +877,227 @@ jobs:
 
       - name: Smoke-test DEB payload
         if: steps.check.outputs.should_build == 'true' && matrix.target == 'deb'
+        env:
+          DEB_VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
+          set -euo pipefail
           mkdir -p build/deb-smoke
-          dpkg-deb --extract "dist/TractEdit_${{ steps.version.outputs.VERSION }}_amd64.deb" build/deb-smoke
+          deb="dist/TractEdit_${DEB_VERSION}_amd64.deb"
+          dpkg-deb --extract "$deb" build/deb-smoke
           entry=build/deb-smoke/usr/share/applications/tractedit.desktop
           grep -Fx 'Exec=tractedit %f' "$entry"
           grep -Eq '^MimeType=([^;]+;)*model/obj(;|$)' "$entry"
           cmp .github/scripts/linux/tractedit-mime.xml build/deb-smoke/usr/share/mime/packages/tractedit-mime.xml
           build/deb-smoke/opt/tractedit/tractedit --version
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          deb = Path("dist") / f"TractEdit_{os.environ['DEB_VERSION']}_amd64.deb"
+          with deb.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          deb.with_name(f"{deb.name}.sha256").write_text(
+              f"{digest}  {deb.name}\n", encoding="utf-8"
+          )
+          PY
 
       - name: Smoke-test Windows ZIP payload
         if: steps.check.outputs.should_build == 'true' && matrix.target == 'exe'
         shell: pwsh
         run: |
-          Expand-Archive "TractEdit-${{ steps.version.outputs.VERSION }}-windows-x64.zip" -DestinationPath build\zip-smoke
+          Expand-Archive "TractEdit-${{ steps.version.outputs.VERSION }}-windows-x64-portable.zip" -DestinationPath build\zip-smoke
+          $internal = 'build\zip-smoke\TractEdit\_internal'
+          $forbidden = @(Get-ChildItem -LiteralPath $internal -Recurse -File | Where-Object {
+            $_.Name -match '^(?i)(api-ms-win-.*\.dll|ucrtbase\.dll|libcrypto-3-x64\.dll|libssl-3-x64\.dll)$'
+          })
+          if ($forbidden.Count -gt 0) {
+            throw ("Unexpected runner/system DLLs bundled: " + (($forbidden | Select-Object -ExpandProperty Name) -join ', '))
+          }
+          foreach ($required in @(
+            'VCRUNTIME140.dll',
+            'libcrypto-3.dll',
+            'libssl-3.dll',
+            'PyQt6\Qt6\plugins\tls\qschannelbackend.dll'
+          )) {
+            if (-not (Test-Path -LiteralPath (Join-Path $internal $required) -PathType Leaf)) {
+              throw "Missing required Windows runtime binary: $required"
+            }
+          }
           & build\zip-smoke\TractEdit\TractEdit.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke-test Windows installer
+        if: steps.check.outputs.should_build == 'true' && matrix.target == 'exe'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.VERSION }}'
+          $installer = (Resolve-Path -LiteralPath "TractEdit-$version-windows-x64-setup.exe").Path
+          $portableZip = (Resolve-Path -LiteralPath "TractEdit-$version-windows-x64-portable.zip").Path
+          foreach ($artifactPath in @($installer, $portableZip)) {
+            $shaFile = "$artifactPath.sha256"
+            if (-not (Test-Path -LiteralPath $shaFile -PathType Leaf)) {
+              throw "Missing SHA-256 sidecar file: $shaFile"
+            }
+            $expectedHash = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expectedLine = "$expectedHash  $(Split-Path -Leaf $artifactPath)"
+            $actualLine = (Get-Content -LiteralPath $shaFile -Raw -Encoding utf8).TrimEnd("`r", "`n")
+            if ($actualLine -ne $expectedLine) {
+              throw "Unexpected SHA-256 content in ${shaFile}: $actualLine"
+            }
+          }
+          $smokeRoot = Join-Path $env:RUNNER_TEMP 'inno-smoke'
+          $installDir = Join-Path $smokeRoot 'TractEdit'
+          $userDataDir = Join-Path $env:RUNNER_TEMP 'inno-smoke-userdata'
+          foreach ($dir in @($smokeRoot, $userDataDir)) {
+            if (Test-Path -LiteralPath $dir) {
+              Remove-Item -LiteralPath $dir -Recurse -Force
+            }
+          }
+          New-Item -ItemType Directory -Path $userDataDir -Force | Out-Null
+          $externalFile = Join-Path $userDataDir 'keep.txt'
+          Set-Content -LiteralPath $externalFile -Value 'preserved-user-data' -Encoding utf8
+
+          function Invoke-SilentInstall {
+            param([string]$InstallerPath, [string]$TargetDir)
+            $proc = Start-Process -FilePath $InstallerPath -ArgumentList @(
+              '/VERYSILENT',
+              '/SUPPRESSMSGBOXES',
+              '/NORESTART',
+              "/DIR=`"$TargetDir`""
+            ) -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              throw "Installer exited with code $($proc.ExitCode)"
+            }
+          }
+
+          Invoke-SilentInstall -InstallerPath $installer -TargetDir $installDir
+
+          foreach ($expected in @('TractEdit.exe', '_internal', '.tractedit-install.json', 'unins000.exe')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $installDir $expected))) {
+              throw "Missing expected installed item: $expected"
+            }
+          }
+
+          $manifest = Get-Content -LiteralPath (Join-Path $installDir '.tractedit-install.json') -Raw -Encoding utf8 | ConvertFrom-Json
+          if ($manifest.schema_version -ne 1 -or
+              $manifest.installer -ne 'inno_setup' -or
+              $manifest.version -ne $version -or
+              $manifest.arch -ne 'x64' -or
+              $manifest.scope -ne 'user' -or
+              -not $manifest.app_id) {
+            throw "Unexpected .tractedit-install.json content: $($manifest | ConvertTo-Json -Compress)"
+          }
+
+          $internal = Join-Path $installDir '_internal'
+          $forbidden = @(Get-ChildItem -LiteralPath $internal -Recurse -File | Where-Object {
+            $_.Name -match '^(?i)(api-ms-win-.*\.dll|ucrtbase\.dll|libcrypto-3-x64\.dll|libssl-3-x64\.dll)$'
+          })
+          if ($forbidden.Count -gt 0) {
+            throw ('Unexpected runner/system DLLs in installed payload: ' + (($forbidden | Select-Object -ExpandProperty Name) -join ', '))
+          }
+          foreach ($required in @(
+            'VCRUNTIME140.dll',
+            'libcrypto-3.dll',
+            'libssl-3.dll',
+            'PyQt6\Qt6\plugins\tls\qschannelbackend.dll'
+          )) {
+            if (-not (Test-Path -LiteralPath (Join-Path $internal $required) -PathType Leaf)) {
+              throw "Missing required Windows runtime binary in installed payload: $required"
+            }
+          }
+
+          $versionOut = (& (Join-Path $installDir 'TractEdit.exe') --version | Out-String)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($versionOut.Trim() -and -not ($versionOut -match [regex]::Escape("Version: $version"))) {
+            throw "Unexpected --version output from installed executable: $versionOut"
+          }
+
+          # Verify deterministic orphan cleanup on in-place upgrade without touching user files.
+          $orphanProbe = Join-Path $internal '_orphan_probe.dll'
+          Set-Content -LiteralPath $orphanProbe -Value 'orphan' -Encoding ascii
+          Invoke-SilentInstall -InstallerPath $installer -TargetDir $installDir
+          if (Test-Path -LiteralPath $orphanProbe) {
+            throw 'In-place upgrade failed to remove orphan probe inside _internal'
+          }
+          if ((Get-Content -LiteralPath $externalFile -Raw -Encoding utf8).Trim() -ne 'preserved-user-data') {
+            throw 'In-place upgrade altered external user file'
+          }
+
+          # Verify non-invasive HKCU Explorer OpenWith registration and zero .gz hijacking.
+          $appReg = 'HKCU:\Software\Classes\Applications\TractEdit.exe'
+          if ((Get-ItemProperty -LiteralPath $appReg -Name 'FriendlyAppName').FriendlyAppName -ne 'TractEdit') {
+            throw 'Missing FriendlyAppName registration'
+          }
+          $openCmd = (Get-ItemProperty -LiteralPath "$appReg\shell\open\command" -Name '(default)').'(default)'
+          if ($openCmd -notlike '*TractEdit.exe*' -or $openCmd -notlike '*%1*') {
+            throw "Unexpected Applications open command: $openCmd"
+          }
+          $allowedExts = @('.trk', '.trx', '.tck', '.vtk', '.vtp', '.nii', '.obj', '.tractedit-session')
+          $supportedProps = Get-ItemProperty -LiteralPath "$appReg\SupportedTypes"
+          foreach ($ext in $allowedExts) {
+            if (-not ($supportedProps.PSObject.Properties.Name -contains $ext)) {
+              throw "Missing SupportedTypes entry for $ext"
+            }
+            $owp = Get-ItemProperty -LiteralPath "HKCU:\Software\Classes\$ext\OpenWithProgids"
+            if (-not ($owp.PSObject.Properties.Name -contains 'TractEdit.Document')) {
+              throw "Missing OpenWithProgids entry for $ext"
+            }
+            $extDefault = (Get-ItemProperty -LiteralPath "HKCU:\Software\Classes\$ext" -ErrorAction SilentlyContinue).'(default)'
+            if ($extDefault -eq 'TractEdit.Document') {
+              throw "Installer unexpectedly overwrote (Default) handler for $ext"
+            }
+          }
+          if ($supportedProps.PSObject.Properties.Name -contains '.gz') {
+            throw 'Installer must never register .gz in SupportedTypes'
+          }
+          $gzOwp = Get-ItemProperty -LiteralPath 'HKCU:\Software\Classes\.gz\OpenWithProgids' -ErrorAction SilentlyContinue
+          if ($gzOwp -and ($gzOwp.PSObject.Properties.Name -contains 'TractEdit.Document')) {
+            throw 'Installer must never register .gz in OpenWithProgids'
+          }
+
+          # Verify clean uninstallation of installed binaries and registry keys.
+          $uninstaller = Join-Path $installDir 'unins000.exe'
+          $uninstProc = Start-Process -FilePath $uninstaller -ArgumentList @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART'
+          ) -Wait -PassThru
+          if ($uninstProc.ExitCode -ne 0) {
+            throw "Uninstaller exited with code $($uninstProc.ExitCode)"
+          }
+          $deadline = (Get-Date).AddSeconds(30)
+          while ((Get-Date) -lt $deadline) {
+            $exeGone = -not (Test-Path -LiteralPath (Join-Path $installDir 'TractEdit.exe'))
+            $internalGone = -not (Test-Path -LiteralPath $internal)
+            $regGone = -not (Test-Path -LiteralPath $appReg) -and -not (Test-Path -LiteralPath 'HKCU:\Software\Classes\TractEdit.Document')
+            if ($exeGone -and $internalGone -and $regGone) {
+              break
+            }
+            Start-Sleep -Milliseconds 250
+          }
+          foreach ($leftover in @('TractEdit.exe', '_internal', '.tractedit-install.json', 'unins000.exe')) {
+            if (Test-Path -LiteralPath (Join-Path $installDir $leftover)) {
+              throw "Uninstall left behind installed item: $leftover"
+            }
+          }
+          if (Test-Path -LiteralPath $appReg) {
+            throw "Uninstall left behind $appReg"
+          }
+          if (Test-Path -LiteralPath 'HKCU:\Software\Classes\TractEdit.Document') {
+            throw 'Uninstall left behind HKCU:\Software\Classes\TractEdit.Document'
+          }
+          foreach ($ext in $allowedExts) {
+            $owp = Get-ItemProperty -LiteralPath "HKCU:\Software\Classes\$ext\OpenWithProgids" -ErrorAction SilentlyContinue
+            if ($owp -and ($owp.PSObject.Properties.Name -contains 'TractEdit.Document')) {
+              throw "Uninstall left behind OpenWithProgids entry for $ext"
+            }
+          }
+          if ((Get-Content -LiteralPath $externalFile -Raw -Encoding utf8).Trim() -ne 'preserved-user-data') {
+            throw 'Uninstall altered external user file'
+          }
+          Remove-Item -LiteralPath $userDataDir -Recurse -Force -ErrorAction SilentlyContinue
 
       # ========== Distribution Artifact Collection ==========
       - name: Upload DMG artifact
@@ -862,7 +1105,9 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ matrix.artifact_name }}
-          path: TractEdit-*.dmg
+          path: |
+            TractEdit-*.dmg
+            TractEdit-*.dmg.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -883,7 +1128,9 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ matrix.artifact_name }}
-          path: dist/TractEdit_*.deb
+          path: |
+            dist/TractEdit_*.deb
+            dist/TractEdit_*.deb.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -891,8 +1138,28 @@ jobs:
         if: steps.check.outputs.should_build == 'true' && matrix.target == 'exe'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ matrix.artifact_name }}
-          path: TractEdit-*-windows-x64.zip
+          path: TractEdit-${{ steps.version.outputs.VERSION }}-windows-x64-portable.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Windows installer artifact
+        if: steps.check.outputs.should_build == 'true' && matrix.target == 'exe'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: TractEdit-${{ steps.version.outputs.VERSION }}-windows-x64-setup.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Windows checksums artifact
+        if: steps.check.outputs.should_build == 'true' && matrix.target == 'exe'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: TractEdit-Windows-x64-checksums
+          path: |
+            TractEdit-${{ steps.version.outputs.VERSION }}-windows-x64-portable.zip.sha256
+            TractEdit-${{ steps.version.outputs.VERSION }}-windows-x64-setup.exe.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -1633,11 +1900,38 @@ jobs:
         with:
           python-version: '3.11'
       - name: Download the final package
-        if: matrix.enabled
+        if: matrix.enabled && matrix.target != 'exe'
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
         with:
           name: ${{ matrix.artifact_name }}
           path: artifact
+      - name: Resolve Windows artifact name
+        id: windows-artifact
+        if: matrix.enabled && matrix.target == 'exe'
+        shell: python {0}
+        run: |
+          import os
+          from pathlib import Path
+          import tomllib
+
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["tool"]["poetry"]["version"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"name=TractEdit-{version}-windows-x64-portable.zip\n")
+              output.write(f"installer_name=TractEdit-{version}-windows-x64-setup.exe\n")
+      - name: Download the final Windows package
+        if: matrix.enabled && matrix.target == 'exe'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ steps.windows-artifact.outputs.name }}
+          path: artifact
+          skip-decompress: true
+      - name: Download the final Windows installer
+        if: matrix.enabled && matrix.target == 'exe'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ steps.windows-artifact.outputs.installer_name }}
+          path: artifact-installer
+          skip-decompress: true
       - name: Prepare isolated package and record identity
         id: package-identity
         if: matrix.enabled && matrix.target != 'appimage'
@@ -1659,20 +1953,106 @@ jobs:
           filenames = {
               "dmg": f"TractEdit-{version}-macos-arm64.dmg",
               "deb": f"TractEdit_{version}_amd64.deb",
-              "exe": f"TractEdit-{version}-windows-x64.zip",
+              "exe": f"TractEdit-{version}-windows-x64-portable.zip",
           }
-          files = list(Path("artifact").iterdir())
+          files = sorted(Path("artifact").iterdir())
           package = Path("artifact") / filenames[target]
-          if files != [package] or not package.is_file():
-              raise RuntimeError(f"Expected exactly {package}, found {files}")
+          checksum_file = package.with_name(f"{package.name}.sha256")
+          expected_files = [package] if target == "exe" else sorted([package, checksum_file])
+          if files != expected_files or not package.is_file():
+              raise RuntimeError(f"Expected exactly {expected_files}, found {files}")
           with package.open("rb") as stream:
               digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          if target != "exe":
+              recorded = checksum_file.read_text(encoding="utf-8")
+              expected_line = f"{digest}  {package.name}\n"
+              if recorded != expected_line:
+                  raise RuntimeError(
+                      f"Checksum sidecar mismatch for {package.name}: {recorded!r}"
+                  )
           root = Path(os.environ["RUNNER_TEMP"]) / "package-under-test"
           root.mkdir()
+          installer_metadata = {}
           if target == "exe":
               with zipfile.ZipFile(package) as archive:
                   archive.extractall(root)
-              executable = root / "TractEdit/TractEdit.exe"
+              zip_app = root / "TractEdit"
+              executable = zip_app / "TractEdit.exe"
+              if (zip_app / ".tractedit-install.json").exists():
+                  raise RuntimeError("Portable Windows ZIP must not contain .tractedit-install.json")
+              installer_name = f"TractEdit-{version}-windows-x64-setup.exe"
+              installer_files = list(Path("artifact-installer").iterdir())
+              installer = Path("artifact-installer") / installer_name
+              if installer_files != [installer] or not installer.is_file():
+                  raise RuntimeError(f"Expected exactly {installer}, found {installer_files}")
+              with installer.open("rb") as stream:
+                  installer_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              installed_root = Path(os.environ["RUNNER_TEMP"]) / "installed-under-test"
+              subprocess.run(
+                  [
+                      str(installer.resolve()),
+                      "/VERYSILENT",
+                      "/SUPPRESSMSGBOXES",
+                      "/NORESTART",
+                      f"/DIR={installed_root}",
+                  ],
+                  check=True,
+                  timeout=180,
+              )
+              installed_exe = installed_root / "TractEdit.exe"
+              manifest_path = installed_root / ".tractedit-install.json"
+              if not installed_exe.is_file() or not manifest_path.is_file():
+                  raise RuntimeError("Windows installer did not deploy TractEdit.exe and .tractedit-install.json")
+              if not (installed_root / "unins000.exe").is_file():
+                  raise RuntimeError("Windows installer did not generate unins000.exe")
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              if (
+                  manifest.get("schema_version") != 1
+                  or manifest.get("installer") != "inno_setup"
+                  or manifest.get("version") != version
+                  or manifest.get("arch") != "x64"
+                  or manifest.get("scope") != "user"
+                  or not manifest.get("app_id")
+              ):
+                  raise RuntimeError(f"Unexpected installer manifest: {manifest}")
+
+              def tree_hashes(base: Path, *, ignore_installer_meta: bool) -> dict[str, str]:
+                  records = {}
+                  for item in sorted(base.rglob("*")):
+                      if not item.is_file():
+                          continue
+                      rel = item.relative_to(base).as_posix()
+                      if ignore_installer_meta and (
+                          rel == ".tractedit-install.json"
+                          or ("/" not in rel and rel.lower().startswith("unins000."))
+                      ):
+                          continue
+                      with item.open("rb") as handle:
+                          records[rel] = hashlib.file_digest(handle, "sha256").hexdigest()
+                  return records
+
+              zip_hashes = tree_hashes(zip_app, ignore_installer_meta=False)
+              installed_hashes = tree_hashes(installed_root, ignore_installer_meta=True)
+              if zip_hashes != installed_hashes:
+                  only_zip = sorted(set(zip_hashes) - set(installed_hashes))[:10]
+                  only_inst = sorted(set(installed_hashes) - set(zip_hashes))[:10]
+                  changed = sorted(
+                      key for key in set(zip_hashes) & set(installed_hashes)
+                      if zip_hashes[key] != installed_hashes[key]
+                  )[:10]
+                  raise RuntimeError(
+                      f"ZIP vs installer payload parity failed: "
+                      f"only_zip={only_zip}, only_installed={only_inst}, changed={changed}"
+                  )
+              installer_metadata = {
+                  "installer": installer.name,
+                  "installer_sha256": installer_digest,
+                  "installed_executable": str(installed_exe),
+                  "installer_parity_files": len(installed_hashes),
+              }
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+                  output.write(f"INSTALLED_EXECUTABLE={installed_exe.as_posix()}\n")
+                  output.write(f"INSTALLER_ROOT={installed_root.as_posix()}\n")
           elif target == "deb":
               subprocess.run(["dpkg-deb", "--extract", str(package), str(root)], check=True, timeout=120)
               executable = root / "opt/tractedit/tractedit"
@@ -1697,7 +2077,7 @@ jobs:
           Path("evidence").mkdir(exist_ok=True)
           identity = {"package": package.name, "package_sha256": digest,
                       "commit": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
-                      "target": target, "executable": str(executable)}
+                      "target": target, "executable": str(executable), **installer_metadata}
           Path("evidence/identity.json").write_text(json.dumps(identity, indent=2) + "\n")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
               output.write(f"PACKAGE={package.resolve().as_posix()}\nEXPECTED_SHA256={digest}\n")
@@ -2153,6 +2533,13 @@ jobs:
 
           evidence = Path(os.environ["GITHUB_WORKSPACE"]) / "evidence"
           title = "TractEdit GUI - Interactive Editor"
+
+          def is_main_window_title(caption):
+              if not caption:
+                  return False
+              base = caption.removesuffix(" \u2014 TractEdit").rstrip("*")
+              return base == title or base.startswith(title + " \u2014 ")
+
           report = {"passed": False, "startup_limit_seconds": 90}
           process = None
           owned = set()
@@ -2205,7 +2592,8 @@ jobs:
                       window_class = ctypes.create_unicode_buffer(256)
                       user.GetClassNameW(hwnd, window_class, len(window_class))
                       rect = wintypes.RECT()
-                      if (pid.value in pids and user.IsWindowVisible(hwnd) and (name is None or text.value == name)
+                      if (pid.value in pids and user.IsWindowVisible(hwnd)
+                              and (name is None or (is_main_window_title(text.value) if name == title else text.value == name))
                               and user.GetWindowRect(hwnd, ctypes.byref(rect))
                               and rect.right > rect.left and rect.bottom > rect.top):
                           found.append({"id": int(hwnd), "pid": pid.value, "title": text.value,
@@ -2224,7 +2612,7 @@ jobs:
                   for record in records or []:
                       bounds = record.get(q.kCGWindowBounds, {})
                       if (record.get(q.kCGWindowOwnerPID) in pids
-                              and (name is None or record.get(q.kCGWindowName) == name)
+                              and (name is None or (is_main_window_title(record.get(q.kCGWindowName, "")) if name == title else record.get(q.kCGWindowName) == name))
                               and record.get(q.kCGWindowLayer) == 0
                               and bounds.get("Width", 0) > 0 and bounds.get("Height", 0) > 0):
                           found.append({"id": int(record[q.kCGWindowNumber]),
@@ -2241,7 +2629,12 @@ jobs:
                               found.append({"pid": pid, "title": name})
                   return found
               command = ["xdotool", "search", "--onlyvisible"]
-              command += ["--class", ".*"] if name is None else ["--name", "^" + name + "$"]
+              if name is None:
+                  command += ["--class", ".*"]
+              elif name == title:
+                  command += ["--name", "^" + name + "(\\*)?( \u2014 .*)?$"]
+              else:
+                  command += ["--name", "^" + name + "$"]
               result = subprocess.run(command, capture_output=True, text=True, timeout=5)
               found = []
               for window in result.stdout.split():
@@ -2617,7 +3010,7 @@ jobs:
                           raise RuntimeError(f"Mesh {path.name}: AXTitle failed with AX error {error}")
                   elif error not in (0, ax.kAXErrorNoValue, ax.kAXErrorAttributeUnsupported):
                       raise RuntimeError(f"Mesh {path.name}: AXFocusedWindow failed with AX error {error}")
-                  if state["title"] == title:
+                  if is_main_window_title(state["title"]):
                       visible = windows(pids)
                       if any(item["id"] == window["id"] and item["pid"] == window["pid"] for item in visible):
                           focus_main_window()
@@ -2706,9 +3099,14 @@ jobs:
                       send_keys("alt", "f")
                       send_keys("m")
                   if sys.platform == "linux":
-                      # The Medoid action shares M, so Qt highlights before triggering.
-                      time.sleep(0.2)
-                      send_keys("return")
+                      # Unique &M triggers immediately; send Return only if menu stays open.
+                      menu_deadline = time.monotonic() + 0.8
+                      while time.monotonic() < menu_deadline:
+                          if has_mesh_file_dialog(windows(refresh_owned(), None)):
+                              break
+                          time.sleep(0.1)
+                      else:
+                          send_keys("return")
                   time.sleep(1)
                   if (
                       sys.platform != "darwin"
@@ -3298,6 +3696,180 @@ jobs:
                   path = root / name
                   if path.exists():
                       print(path.read_text("utf-8"))
+      - name: Validate Windows installed copy (CLI, worker and GUI)
+        if: matrix.enabled && matrix.target == 'exe'
+        shell: python {0}
+        timeout-minutes: 6
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import textwrap
+          import tomllib
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          installed_exe = Path(os.environ["INSTALLED_EXECUTABLE"])
+          verifier = os.environ["VERIFIER"]
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["tool"]["poetry"]["version"]
+
+          clean_env = os.environ.copy()
+          for key in ("PYTHONPATH", "PYTHONHOME", "QT_QPA_PLATFORM", "APPIMAGE_EXTRACT_AND_RUN"):
+              clean_env.pop(key, None)
+
+          ver_proc = subprocess.run(
+              [str(installed_exe), "--version"],
+              env=clean_env,
+              capture_output=True,
+              text=True,
+              check=True,
+              timeout=60,
+          )
+          if ver_proc.stdout.strip() and f"Version: {version}" not in ver_proc.stdout:
+              raise RuntimeError(f"Unexpected installed --version output: {ver_proc.stdout!r}")
+
+          sci_src = runner_temp / "scientific"
+          sci_dir = runner_temp / "installed-scientific"
+          sci_dir.mkdir(parents=True, exist_ok=True)
+          for fixture_name in ("input.trk", "anat.nii.gz", "fixture.json"):
+              shutil.copyfile(sci_src / fixture_name, sci_dir / fixture_name)
+
+          subprocess.run(
+              [str(installed_exe), "input.trk", "--convert-to", "output.trx"],
+              cwd=sci_dir,
+              env=clean_env,
+              check=True,
+              timeout=180,
+          )
+          subprocess.run(
+              [str(installed_exe), "input.trk", "--density-map", "tdi.nii.gz", "--anat", "anat.nii.gz"],
+              cwd=sci_dir,
+              env=clean_env,
+              check=True,
+              timeout=180,
+          )
+          oracle = textwrap.dedent("""
+          import json
+          from pathlib import Path
+          import sys
+          import nibabel as nib
+          import numpy as np
+          import trx.trx_file_memmap as tbx
+
+          root = Path(sys.argv[1])
+          fixture = json.loads((root / "fixture.json").read_text(encoding="utf-8"))
+          affine = np.array(fixture["affine"])
+          expected = [nib.affines.apply_affine(affine, np.array(p)) for p in fixture["voxel_streamlines"]]
+          trx = tbx.load(str(root / "output.trx"))
+          try:
+              actual = list(trx.streamlines)
+              assert len(actual) == 2
+              for obs, ref in zip(actual, expected):
+                  np.testing.assert_allclose(obs, ref, atol=1e-4)
+              np.testing.assert_allclose(np.asarray(trx.data_per_streamline["score"]).reshape(-1), [1.25, 2.5], atol=1e-5)
+              np.testing.assert_allclose(np.concatenate(list(trx.data_per_vertex["fa"])).reshape(-1), [0.2, 0.3, 0.4, 0.5, 0.6], atol=1e-5)
+          finally:
+              trx.close()
+          image = nib.load(root / "tdi.nii.gz")
+          oracle_grid = np.zeros((6, 6, 6), dtype=np.float32)
+          for points in fixture["voxel_streamlines"]:
+              for point in points:
+                  oracle_grid[tuple(int(v) for v in point)] += 1
+          np.testing.assert_array_equal(np.asarray(image.dataobj), oracle_grid)
+          np.testing.assert_allclose(image.affine, affine)
+          """)
+          subprocess.run([verifier, "-c", oracle, str(sci_dir)], check=True, timeout=60)
+
+          worker_log = Path("evidence/installed-advanced-worker.log")
+          with worker_log.open("w", encoding="utf-8") as log:
+              subprocess.run(
+                  [
+                      verifier,
+                      "-B",
+                      str(runner_temp / "package-overlay-probe.py"),
+                      str(installed_exe),
+                      str(Path.cwd()),
+                      str(runner_temp / "installed-overlay-smoke"),
+                  ],
+                  cwd=runner_temp,
+                  env=clean_env,
+                  stdout=log,
+                  stderr=subprocess.STDOUT,
+                  check=True,
+                  timeout=150,
+              )
+
+          gui_temp = runner_temp / "installed-gui-temp"
+          gui_workspace = runner_temp / "installed-gui-workspace"
+          gui_temp.mkdir(parents=True, exist_ok=True)
+          (gui_workspace / "evidence").mkdir(parents=True, exist_ok=True)
+          gui_env = clean_env.copy()
+          gui_env["EXECUTABLE"] = str(installed_exe)
+          gui_env["RUNNER_TEMP"] = str(gui_temp)
+          gui_env["GITHUB_WORKSPACE"] = str(gui_workspace)
+          try:
+              subprocess.run(
+                  [verifier, str(runner_temp / "package-gui-probe.py")],
+                  env=gui_env,
+                  check=True,
+                  timeout=180,
+              )
+          finally:
+              for src_name, dst_name in (("gui.json", "installed-gui.json"), ("gui.log", "installed-gui.log")):
+                  src_file = gui_workspace / "evidence" / src_name
+                  if src_file.is_file():
+                      shutil.copyfile(src_file, Path("evidence") / dst_name)
+          Path("evidence/windows-installer-validation.json").write_text(
+              json.dumps(
+                  {
+                      "installed_executable": str(installed_exe),
+                      "cli_version_passed": True,
+                      "cli_conversion_tdi_passed": True,
+                      "advanced_worker_passed": True,
+                      "gui_probe_passed": True,
+                  },
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+
+      - name: Uninstall tested Windows installer
+        if: always() && matrix.enabled && matrix.target == 'exe' && env.INSTALLER_ROOT != ''
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installDir = $env:INSTALLER_ROOT
+          $uninstaller = Join-Path $installDir 'unins000.exe'
+          if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
+            $uninstaller = (Resolve-Path -LiteralPath $uninstaller).Path
+            $proc = Start-Process -FilePath $uninstaller -ArgumentList @(
+              '/VERYSILENT',
+              '/SUPPRESSMSGBOXES',
+              '/NORESTART'
+            ) -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              throw "Uninstaller exited with code $($proc.ExitCode)"
+            }
+          }
+          $deadline = (Get-Date).AddSeconds(30)
+          while ((Get-Date) -lt $deadline) {
+            $exeGone = -not (Test-Path -LiteralPath (Join-Path $installDir 'TractEdit.exe'))
+            $regGone = -not (Test-Path -LiteralPath 'HKCU:\Software\Classes\Applications\TractEdit.exe')
+            if ($exeGone -and $regGone) {
+              break
+            }
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path -LiteralPath (Join-Path $installDir 'TractEdit.exe')) {
+            throw "Windows uninstaller left TractEdit.exe behind in $installDir"
+          }
+          if (Test-Path -LiteralPath 'HKCU:\Software\Classes\Applications\TractEdit.exe') {
+            throw 'Windows uninstaller left HKCU:\Software\Classes\Applications\TractEdit.exe behind'
+          }
+
       - name: Diagnose macOS GUI failure
         if: always() && matrix.enabled && runner.os == 'macOS' && steps.packaged-gui.outcome == 'failure'
         shell: python {0}
@@ -3437,3 +4009,139 @@ jobs:
               summary.write("\nDetails are in the **Report validation diagnostics** step log.\n")
     env:
       TARGET: ${{ matrix.target }}
+
+  # ========== Automatic Release Checksums Manifest ==========
+  release-checksums:
+    name: Generate release checksums manifest
+    needs: [build, appimage-compatibility, validate-packages]
+    if: >-
+      always()
+      && github.event_name == 'workflow_dispatch'
+      && (inputs.build_macos || inputs.build_appimage || inputs.build_deb || inputs.build_windows)
+      && needs.build.result == 'success'
+      && needs.validate-packages.result == 'success'
+      && (needs.appimage-compatibility.result == 'success' || needs.appimage-compatibility.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout checksum generator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Resolve release version
+        id: version
+        shell: python {0}
+        run: |
+          import os
+          from pathlib import Path
+          import tomllib
+
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["tool"]["poetry"]["version"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"VERSION={version}\n")
+              output.write(f"WIN_ZIP_NAME=TractEdit-{version}-windows-x64-portable.zip\n")
+              output.write(f"WIN_SETUP_NAME=TractEdit-{version}-windows-x64-setup.exe\n")
+
+      - name: Download validated macOS artifact
+        if: inputs.build_macos
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: TractEdit-macOS-arm64
+          path: release-artifacts/macos
+
+      - name: Download validated AppImage artifact
+        if: inputs.build_appimage
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: TractEdit-Linux-AppImage
+          path: release-artifacts/appimage
+
+      - name: Download validated DEB artifact
+        if: inputs.build_deb
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: TractEdit-Linux-DEB
+          path: release-artifacts/deb
+
+      - name: Download validated Windows ZIP artifact
+        if: inputs.build_windows
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ steps.version.outputs.WIN_ZIP_NAME }}
+          path: release-artifacts/windows
+          skip-decompress: true
+
+      - name: Download validated Windows installer artifact
+        if: inputs.build_windows
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ steps.version.outputs.WIN_SETUP_NAME }}
+          path: release-artifacts/windows
+          skip-decompress: true
+
+      - name: Download validated Windows checksums artifact
+        if: inputs.build_windows
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: TractEdit-Windows-x64-checksums
+          path: release-artifacts/windows
+
+      - name: Generate and verify release checksums manifest
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          BUILD_MACOS: ${{ inputs.build_macos }}
+          BUILD_APPIMAGE: ${{ inputs.build_appimage }}
+          BUILD_DEB: ${{ inputs.build_deb }}
+          BUILD_WINDOWS: ${{ inputs.build_windows }}
+        shell: python {0}
+        run: |
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          version = os.environ["VERSION"]
+          expected_count = (
+              (1 if os.environ["BUILD_MACOS"] == "true" else 0)
+              + (1 if os.environ["BUILD_APPIMAGE"] == "true" else 0)
+              + (1 if os.environ["BUILD_DEB"] == "true" else 0)
+              + (2 if os.environ["BUILD_WINDOWS"] == "true" else 0)
+          )
+          output_path = Path(f"TractEdit-{version}-checksums.sha256")
+          cmd = [
+              sys.executable,
+              ".github/scripts/generate_release_checksums.py",
+              "--input-dir",
+              "release-artifacts",
+              "--version",
+              version,
+              "--output",
+              str(output_path),
+          ]
+          if expected_count < 5:
+              cmd.append("--allow-partial")
+          subprocess.run(cmd, check=True)
+          lines = [
+              line
+              for line in output_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          ]
+          if len(lines) != expected_count:
+              raise SystemExit(
+                  f"Expected {expected_count} checksum entries, got {len(lines)}"
+              )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"### Release checksums (`{output_path.name}`)\n\n```text\n")
+              summary.write("\n".join(lines) + "\n```\n")
+
+      - name: Upload release checksums manifest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: TractEdit-${{ steps.version.outputs.VERSION }}-checksums.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 30

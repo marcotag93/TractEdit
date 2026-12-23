@@ -13,20 +13,30 @@ Handles creation of QAction objects, menus, and action state management.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from PyQt6 import sip
+from PyQt6.QtCore import QObject, QUrl
 from PyQt6.QtWidgets import QMenuBar
-from PyQt6.QtGui import QAction, QKeySequence, QActionGroup
+from PyQt6.QtGui import QAction, QKeySequence, QActionGroup, QDesktopServices
 
-from ..utils import ColorMode, RADIUS_INCREMENT
+from .. import __version__
+from ..file_drop import recent_file_kind
+from ..utils import ColorMode, RADIUS_INCREMENT, signals_blocked
 from ..tractogram_arrays import active_array
 from ..logic.state_manager import ActionType
+from ..workers import is_qt_deleted
 
 if TYPE_CHECKING:
     from ..main_window import MainWindow
 
 logger = logging.getLogger(__name__)
+
+WEBSITE_URL = "https://tractedit.org"
+DOCS_URL_TEMPLATE = "https://tractedit.org/{version}/guides/first/"
+CITATION_URL = "https://tractedit.org/about/#citation"
 
 
 # ============================================================================
@@ -74,7 +84,15 @@ class ActionsManager:
 
         # File Actions
         self._add_action("open_session_action", "Open Session...", mw._open_session)
-        self._add_action("save_session_action", "Save Session", mw._save_session)
+        self._add_action(
+            "save_session_action", "Save Session...", mw._save_session,
+            status_tip="Save the current editing session to a new timestamped archive",
+        )
+        self._add_action(
+            "quick_save_session_action", "Quick-Save Session", mw._quick_save_session,
+            shortcut="Ctrl+Alt+S",
+            status_tip="Save directly to the active session file, or prompt if unsaved",
+        )
 
         self._add_action(
             "load_file_action", "&Load Tractogram...", mw._trigger_load_streamlines,
@@ -119,8 +137,22 @@ class ActionsManager:
         )
 
         self._add_action(
-            "view_odf_tunnel_action", "Show ODF &Tunnel", mw._toggle_odf_tunnel,
+            "view_odf_tunnel_action", "Show 3D ODF &Tunnel", mw._toggle_odf_tunnel,
             status_tip=f"Show ODF glyphs masked by current bundle (< {mw.MAX_ODF_STREAMLINES} fibers)",
+            checkable=True, enabled=False,
+        )
+
+        def _toggle_odf_slices(checked: bool) -> None:
+            if is_qt_deleted(mw):
+                return
+            panel = getattr(mw, "vtk_panel", None)
+            if panel is not None:
+                panel.set_odf_slice_overlay(checked)
+
+        self._add_action(
+            "view_odf_slices_action", "Show ODF on 2D Slices",
+            _toggle_odf_slices,
+            status_tip="Show direction-colored FOD/ODF glyphs on anatomical slices",
             checkable=True, enabled=False,
         )
 
@@ -163,7 +195,7 @@ class ActionsManager:
 
         # New ROI Action
         self._add_action(
-            "new_roi_action", "New &ROI", mw._trigger_new_roi,
+            "new_roi_action", "&New ROI", mw._trigger_new_roi,
             status_tip="Create a new empty ROI for manual drawing",
             enabled=False,
         )
@@ -198,22 +230,30 @@ class ActionsManager:
 
         # Clear All ROIs Action
         self._add_action(
-            "clear_all_rois_action", "Clear All ROIs", mw._trigger_clear_all_rois,
+            "clear_all_rois_action", "Clear All ROIs...",
+            lambda: mw._trigger_clear_all_rois(confirm=True),
             status_tip="Remove all loaded ROI overlays",
             enabled=False,
         )
 
         # Clear All Data Action
         self._add_action(
-            "clear_all_data_action", "Clear &All", mw._trigger_clear_all_data,
-            status_tip="Clear all loaded data (Streamlines, Image, ROIs)",
+            "clear_all_data_action", "Clear &All...",
+            lambda: mw._trigger_clear_all_data(confirm=True),
+            status_tip="Clear all loaded data (Streamlines, Image, ROIs, Meshes)",
             enabled=False,
         )
 
         # Save Streamlines Action
         self._add_action(
             "save_file_action", "&Save As...", mw._trigger_save_streamlines,
+            shortcut=QKeySequence.StandardKey.Save,
             status_tip="Save the modified streamlines to a trk, tck or trx file",
+            enabled=False,
+        )
+
+        self._add_action(
+            "save_selected_action", "Save Selected Only...", mw._trigger_save_selected,
             enabled=False,
         )
 
@@ -253,9 +293,25 @@ class ActionsManager:
             enabled=False,
         )
 
+        # Parcellation Intersection Action
+        self._add_action(
+            "recalc_parcellation_action", "Calculate Parcellation &Intersection",
+            lambda: mw.connectivity_manager.recalculate_all_intersections(),
+            status_tip="Calculate or recalculate parcellation intersections for visible streamlines",
+            enabled=False,
+        )
+
+        # Surface Mapping Action
+        self._add_action(
+            "open_surface_mapping_action", "&Surface Mapping...",
+            mw._trigger_open_surface_mapping,
+            status_tip="Open Tractography Mapping panel for a loaded surface mesh",
+            enabled=False,
+        )
+
         # Exit Action
         self._add_action(
-            "exit_action", "&Exit", mw.close,
+            "exit_action", "E&xit", mw.close,
             status_tip="Exit the application",
             shortcut=QKeySequence("Ctrl+Q"),
         )
@@ -317,11 +373,19 @@ class ActionsManager:
         self._add_action(
             "color_orientation_action", "Color by Orientation",
             lambda: mw._set_color_mode(ColorMode.ORIENTATION),
-            status_tip="Color streamlines by local orientation (RGB)",
+            status_tip="Color each streamline by the orientation between its endpoints (RGB)",
             checkable=True, enabled=False,
         )
         mw.color_orientation_action.setChecked(True)
         mw.coloring_action_group.addAction(mw.color_orientation_action)
+
+        self._add_action(
+            "color_local_tangent_action", "Color by Local Orientation",
+            lambda: mw._set_color_mode(ColorMode.LOCAL_TANGENT),
+            status_tip="Color each vertex by the local streamline direction (RGB)",
+            checkable=True, enabled=False,
+        )
+        mw.coloring_action_group.addAction(mw.color_local_tangent_action)
 
         self._add_action(
             "color_scalar_action", "Color by Scalar",
@@ -331,7 +395,14 @@ class ActionsManager:
         )
         mw.coloring_action_group.addAction(mw.color_scalar_action)
 
-        # Command Actions
+        # Selection & Dissection Actions
+        self._add_action(
+            "invert_select_action", "&Invert Selection",
+            mw._perform_invert_selection,
+            status_tip="Invert the current streamline selection (I)",
+            shortcut="I", enabled=False,
+        )
+
         self._add_action(
             "clear_select_action", "&Clear Selection",
             lambda: mw.state_manager.perform_clear_selection(),
@@ -353,16 +424,26 @@ class ActionsManager:
             status_tip="Reset the 3D camera view",
         )
 
+        # 3D Hover Info Toggle Action
+        self._add_action(
+            "hover_info_action",
+            "3D &Hover Info",
+            lambda checked: getattr(mw, "_toggle_hover_info_3d", lambda _v: None)(checked),
+            status_tip="Show details and highlight when hovering 3D meshes, polylines, and surface polygons",
+            checkable=True,
+        )
+        mw.hover_info_action.setChecked(bool(getattr(mw, "hover_info_3d_enabled", True)))
+
         # Increase/Decrease Radius Actions
         self._add_action(
-            "increase_radius_action", "&Increase Radius",
+            "increase_radius_action", "Incr&ease Radius",
             lambda: mw.state_manager.increase_radius(),
             status_tip=f"Increase the selection sphere radius (+{RADIUS_INCREMENT}mm)",
             shortcut="+", enabled=False,
         )
 
         self._add_action(
-            "decrease_radius_action", "&Decrease Radius",
+            "decrease_radius_action", "Decrea&se Radius",
             lambda: mw.state_manager.decrease_radius(),
             status_tip=f"Decrease the selection sphere radius (-{RADIUS_INCREMENT}mm)",
             shortcut="-", enabled=False,
@@ -371,9 +452,13 @@ class ActionsManager:
         self._add_action(
             "hide_sphere_action", "&Hide Selection Sphere",
             lambda: mw.state_manager.hide_sphere(),
-            status_tip="Hide the blue selection sphere (Esc)",
-            shortcut="Esc",
+            status_tip="Hide the blue selection sphere",
         )
+        self._add_action(
+            "escape_action", "Leave drawing mode or hide selection sphere",
+            lambda: mw.drawing_modes_manager.handle_escape(), shortcut="Esc",
+        )
+        mw.addAction(mw.escape_action)
 
         # Settings Menu - Theme Actions
         self._add_action(
@@ -410,9 +495,31 @@ class ActionsManager:
 
         # Help Menu
         self._add_action(
+            "documentation_action",
+            "Online &Documentation",
+            lambda: self._open_external_url(
+                DOCS_URL_TEMPLATE.format(version=__version__)
+            ),
+            status_tip="Open TractEdit documentation on tractedit.org",
+        )
+        self._add_action(
+            "cite_action",
+            "&Cite TractEdit",
+            lambda: self._open_external_url(CITATION_URL),
+            status_tip="Open citation details, BibTeX and Zotero/RIS export on tractedit.org",
+        )
+        self._add_action(
             "about_action", "&About TractEdit...", mw._show_about_dialog,
             status_tip="Show information about TractEdit",
         )
+
+    def _open_external_url(self, url: str) -> None:
+        """Open an external documentation URL in the default web browser."""
+        if not QDesktopServices.openUrl(QUrl(url)):
+            logger.warning("Could not open external URL: %s", url)
+            vtk_panel = getattr(self.mw, "vtk_panel", None)
+            if vtk_panel is not None and hasattr(vtk_panel, "update_status"):
+                vtk_panel.update_status(f"Could not open browser. Visit: {url}")
 
     def create_menus(self) -> None:
         """Creates the main menu bar and populates it with actions."""
@@ -424,31 +531,49 @@ class ActionsManager:
         file_menu.addAction(mw.load_file_action)
         file_menu.addAction(mw.load_bg_image_action)
         file_menu.addAction(mw.load_mesh_action)
-        file_menu.addAction(mw.load_texture_action)
-        file_menu.addAction(mw.import_polyline_csv_action)
-        file_menu.addAction(mw.import_surface_polygon_action)
         file_menu.addAction(mw.load_roi_action)
         file_menu.addAction(mw.new_roi_action)
-        file_menu.addAction(mw.load_odf_action)
-        file_menu.addAction(mw.load_parcellation_action)
+
+        import_menu = file_menu.addMenu("Im&port")
+        mw.import_menu = import_menu
+        import_menu.addAction(mw.load_parcellation_action)
+        def load_lookup():
+            from .connectome import load_atlas_lut
+
+            load_atlas_lut(mw)
+
+        mw.atlas_lut_action = import_menu.addAction("Load atlas lookup table...", load_lookup)
+        import_menu.addAction(mw.load_odf_action)
+        import_menu.addSeparator()
+        import_menu.addAction(mw.load_texture_action)
+        import_menu.addAction(mw.import_polyline_csv_action)
+        import_menu.addAction(mw.import_surface_polygon_action)
 
         file_menu.addSeparator()
         file_menu.addAction(mw.open_session_action)
         file_menu.addAction(mw.save_session_action)
-        file_menu.addSeparator()
-        file_menu.addAction(mw.calc_centroid_action)
-        file_menu.addAction(mw.calc_medoid_action)
-        file_menu.addAction(mw.compute_connectivity_action)
-        file_menu.addSeparator()
-        file_menu.addAction(mw.close_bundle_action)
-        file_menu.addAction(mw.clear_bg_image_action)
-        file_menu.addAction(mw.clear_all_rois_action)
-        file_menu.addAction(mw.clear_all_data_action)
+        file_menu.addAction(mw.quick_save_session_action)
+        mw.recent_files_menu = file_menu.addMenu("Open Recen&t")
+        self.update_recent_files_menu()
+
         file_menu.addSeparator()
         file_menu.addAction(mw.save_file_action)
-        file_menu.addAction(mw.save_density_map_action)
-        file_menu.addAction(mw.screenshot_action)
-        file_menu.addAction(mw.export_html_action)
+        file_menu.addAction(mw.save_selected_action)
+        export_menu = file_menu.addMenu("&Export")
+        mw.export_menu = export_menu
+        export_menu.addAction(mw.save_density_map_action)
+        export_menu.addAction(mw.screenshot_action)
+        export_menu.addAction(mw.export_html_action)
+
+        file_menu.addSeparator()
+        clear_menu = file_menu.addMenu("&Clear")
+        mw.clear_menu = clear_menu
+        clear_menu.addAction(mw.close_bundle_action)
+        clear_menu.addAction(mw.clear_bg_image_action)
+        clear_menu.addAction(mw.clear_all_rois_action)
+        clear_menu.addSeparator()
+        clear_menu.addAction(mw.clear_all_data_action)
+
         file_menu.addSeparator()
         file_menu.addAction(mw.exit_action)
 
@@ -456,25 +581,69 @@ class ActionsManager:
         edit_menu = main_bar.addMenu("&Edit")
         edit_menu.addAction(mw.undo_action)
         edit_menu.addAction(mw.redo_action)
+        edit_menu.addSeparator()
+        edit_menu.addAction(mw.invert_select_action)
+        edit_menu.addAction(mw.delete_select_action)
+        edit_menu.addAction(mw.clear_select_action)
+        mw.commit_filters_action = edit_menu.addAction("Commit Filters", mw.roi_manager.commit_filters)
+        edit_menu.addSeparator()
+        edit_menu.addAction(mw.increase_radius_action)
+        edit_menu.addAction(mw.decrease_radius_action)
+        edit_menu.addAction(mw.hide_sphere_action)
+        edit_menu.addSeparator()
+        edit_menu.addAction(mw.auto_fill_action)
 
         # View Menu
         view_menu = main_bar.addMenu("&View")
+        from .viewport_menu import add_viewport_menus
+
+        add_viewport_menus(view_menu, mw)
 
         # Color Sub-menu
         color_menu = view_menu.addMenu("Streamline Color")
         color_menu.addAction(mw.color_default_action)
         color_menu.addAction(mw.color_orientation_action)
+        color_menu.addAction(mw.color_local_tangent_action)
         color_menu.addAction(mw.color_scalar_action)
+        from .streamline_display import sample_map, add_geometry_controls
+
+        mw.sample_map_action = color_menu.addAction("Sample NIfTI scalar map…", lambda: sample_map(mw))
 
         # Geometry Sub-menu
         geo_menu = view_menu.addMenu("Streamline &Geometry")
         geo_menu.addAction(mw.geo_lines_action)
         geo_menu.addAction(mw.geo_tubes_action)
+        add_geometry_controls(geo_menu, mw)
 
-        # ODF Tunnel View
+        # ODF & Parcellation Views
         view_menu.addSeparator()
         view_menu.addAction(mw.view_odf_tunnel_action)
+        view_menu.addAction(mw.view_odf_slices_action)
+        def _set_odf_grid_density(mode: str) -> None:
+            if is_qt_deleted(mw):
+                return
+            panel = getattr(mw, "vtk_panel", None)
+            if panel is not None:
+                panel.set_odf_grid_density(mode)
+
+        mw.odf_grid_menu = view_menu.addMenu("2D ODF Grid Density")
+        grid_group = QActionGroup(mw.odf_grid_menu)
+        for label, mode in (("Adapt to Zoom", "adaptive"), ("Standard", "standard"),
+                            ("High", "high"), ("Very High", "very_high")):
+            action = mw.odf_grid_menu.addAction(label)
+            grid_group.addAction(action)
+            action.setData(mode)
+            action.setCheckable(True)
+            action.setChecked(mode == "adaptive")
+            action.triggered.connect(
+                lambda _, value=mode: _set_odf_grid_density(value)
+            )
         view_menu.addAction(mw.view_parcellation_action)
+        view_menu.addAction(mw.hover_info_action)
+
+        # Camera
+        view_menu.addSeparator()
+        view_menu.addAction(mw.reset_camera_action)
 
         # Dock Panel Toggle
         if mw.data_dock_widget:
@@ -484,27 +653,9 @@ class ActionsManager:
             view_menu.addSeparator()
             view_menu.addAction(mw.toggle_data_panel_action)
 
-        # Commands Menu
-        commands_menu = main_bar.addMenu("&Commands")
-        commands_menu.addAction(mw.reset_camera_action)
-        commands_menu.addAction(mw.screenshot_action)
-        commands_menu.addSeparator()
-        commands_menu.addAction(mw.clear_select_action)
-        commands_menu.addAction(mw.delete_select_action)
-        commands_menu.addSeparator()
-        commands_menu.addAction(mw.increase_radius_action)
-        commands_menu.addAction(mw.decrease_radius_action)
-        commands_menu.addSeparator()
-        commands_menu.addAction(mw.hide_sphere_action)
-
-        # Settings Menu
-        settings_menu = main_bar.addMenu("&Settings")
-
-        settings_menu.addAction(mw.auto_fill_action)
-        settings_menu.addSeparator()
-
         # Theme Sub-menu
-        theme_menu = settings_menu.addMenu("&Theme")
+        view_menu.addSeparator()
+        theme_menu = view_menu.addMenu("&Theme")
         theme_menu.addAction(mw.theme_light_action)
         theme_menu.addAction(mw.theme_dark_action)
         theme_menu.addAction(mw.theme_system_action)
@@ -521,21 +672,37 @@ class ActionsManager:
             else:
                 mw.theme_system_action.setChecked(True)
         else:
-            # Default to system if theme manager not yet initialized
             mw.theme_system_action.setChecked(True)
 
-        # Shortcuts Menu
+        # Analysis Menu
+        analysis_menu = main_bar.addMenu("&Analysis")
+        analysis_menu.addAction(mw.calc_centroid_action)
+        analysis_menu.addAction(mw.calc_medoid_action)
+        analysis_menu.addSeparator()
+        analysis_menu.addAction(mw.compute_connectivity_action)
+        def explore():
+            from .connectome import explore_matrix
+
+            explore_matrix(mw)
+
+        mw.explore_matrix_action = analysis_menu.addAction("Explore connectivity...", explore)
+        analysis_menu.addAction(mw.recalc_parcellation_action)
+        analysis_menu.addSeparator()
+        analysis_menu.addAction(mw.open_surface_mapping_action)
+
+        # Shortcuts Reference Menu (read-only list)
         shortcuts_menu = main_bar.addMenu("&Shortcuts")
 
         shortcut_sections = (
             ("Selection Tools", (
-                ("s", "Add streamlines at cursor to selection"),
-                ("Shift + s", "Remove streamlines at cursor from selection"),
-                ("i", "Invert selection"),
-                ("d", "Delete selection"),
-                ("c", "Clear selection"),
-                ("+ / =", "Increase sphere radius"),
-                ("-", "Decrease sphere radius"),
+                ("S", "Add streamlines at cursor to selection"),
+                ("Shift + S", "Remove streamlines at cursor from selection"),
+                ("I", "Invert selection"),
+                ("D", "Delete selection"),
+                ("C", "Clear selection"),
+                ("+ / =", "Increase selection sphere radius"),
+                ("-", "Decrease selection sphere radius"),
+                ("Esc", "Hide selection sphere / cancel active drawing"),
             )),
             ("Slice Navigation", (
                 ("↑ / ↓", "Axial (Z-axis)"),
@@ -548,13 +715,28 @@ class ActionsManager:
                 ("2", "Toggle eraser mode"),
                 ("3", "Toggle sphere mode"),
                 ("4", "Toggle rectangle mode"),
+                ("Ctrl + Click / Drag", "Move sphere / rectangle ROI"),
+                ("Ctrl + Scroll", "Resize sphere ROI"),
+            )),
+            ("Surface Annotations", (
+                ("Hover (3D)", "Inspect mesh, polyline or surface polygon"),
+                ("Double-Click (3D)", "Locate mesh, polyline or polygon in Data Panel"),
+                ("Right-Click (3D)", "Context actions for mesh, polyline or polygon"),
+                ("Alt + Left Drag", "Rotate view while drawing polyline / polygon"),
+                ("Backspace", "Remove last picked point"),
+                ("Enter / Space", "Finish polyline / close or save polygon"),
+            )),
+            ("Data Panel", (
+                ("Ctrl + A", "Select / deselect all in current scope"),
+                ("Ctrl + Shift + Click", "Select range in tree"),
             )),
             ("General", (
                 ("Ctrl + S", "Save As"),
+                ("Ctrl + Alt + S", "Quick-Save Session"),
                 ("Ctrl + Z", "Undo"),
-                ("Ctrl + Y", "Redo"),
-                ("Ctrl + P", "Screenshot"),
-                ("Ctrl + Q", "Quit"),
+                ("Ctrl + Y / Ctrl + Shift + Z", "Redo"),
+                ("Ctrl + P", "Save Screenshot"),
+                ("Ctrl + Q", "Exit"),
             )),
         )
         for section, entries in shortcut_sections:
@@ -569,6 +751,9 @@ class ActionsManager:
         mw.help_menu = help_menu
         help_menu.aboutToShow.connect(mw.update_notifier.dismiss_tip)
         help_menu.aboutToShow.connect(mw.appimage_integration.dismiss_tip)
+        help_menu.addAction(mw.documentation_action)
+        help_menu.addAction(mw.cite_action)
+        help_menu.addSeparator()
         help_menu.addAction(mw.update_notifier.check_action)
         help_menu.addAction(mw.update_notifier.release_action)
         help_menu.addAction(mw.update_notifier.auto_action)
@@ -578,9 +763,41 @@ class ActionsManager:
         help_menu.addSeparator()
         help_menu.addAction(mw.about_action)
 
+    def update_recent_files_menu(self) -> None:
+        """Rebuild the File -> Open Recent submenu from MainWindow state."""
+        mw = self.mw
+        menu = getattr(mw, "recent_files_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        paths = list(getattr(mw, "recent_files", ()))
+        if not paths:
+            empty = QAction("(No recent files)", mw)
+            empty.setEnabled(False)
+            menu.addAction(empty)
+            return
+        for idx, path in enumerate(paths, start=1):
+            kind = recent_file_kind(path)
+            name = os.path.basename(path) or path
+            label = f"{idx}. {name}  [{kind}]".replace("&", "&&")
+            action = QAction(label, mw)
+            action.setStatusTip(path)
+            action.setToolTip(path)
+            action.triggered.connect(
+                lambda _checked=False, p=path: mw._open_recent_file(p)
+            )
+            menu.addAction(action)
+        menu.addSeparator()
+        clear_action = QAction("Clear Recent", mw)
+        clear_action.setStatusTip("Clear the list of recently opened files and sessions")
+        clear_action.triggered.connect(mw._clear_recent_files)
+        menu.addAction(clear_action)
+
     def update_action_states(self) -> None:
         """Enables/disables actions based on current application state."""
         mw = self.mw
+        if isinstance(mw, QObject) and sip.isdeleted(mw):
+            return
 
         has_streamlines = mw.tractogram_data is not None
         has_odf = mw.odf_data is not None
@@ -623,9 +840,22 @@ class ActionsManager:
             not session_busy and not workers_busy
         )
         mw.save_session_action.setStatusTip(
-            "Save the current editing session"
+            "Save the current editing session to a new timestamped archive"
         )
+        if getattr(mw, "quick_save_session_action", None) is not None:
+            mw.quick_save_session_action.setEnabled(
+                not session_busy and not workers_busy
+            )
         mw.view_odf_tunnel_action.setEnabled(has_odf and has_streamlines)
+        mw.view_odf_slices_action.setEnabled(has_odf and has_image)
+        mw.odf_grid_menu.setEnabled(has_odf and has_image)
+        if not (has_odf and has_image):
+            if mw.view_odf_slices_action.isChecked():
+                with signals_blocked(mw.view_odf_slices_action):
+                    mw.view_odf_slices_action.setChecked(False)
+            panel = getattr(mw, "vtk_panel", None)
+            if panel is not None and getattr(panel, "_odf_slice_overlay", None) is not None:
+                panel.set_odf_slice_overlay(False)
         mw.load_roi_action.setEnabled(has_image)
         mw.new_roi_action.setEnabled(has_image)
         mw.draw_mode_action.setEnabled(bool(mw.roi_layers))
@@ -641,15 +871,32 @@ class ActionsManager:
         )
         mw.calc_centroid_action.setEnabled(has_streamlines)
         mw.calc_medoid_action.setEnabled(has_streamlines)
-        mw.save_file_action.setEnabled(has_streamlines)
+        length_panel = getattr(
+            getattr(mw, "data_panel_manager", None), "length_filter", None
+        )
+        measuring_length = bool(
+            getattr(length_panel, "_measuring_apply", False)
+            and getattr(length_panel, "version", None)
+            == getattr(mw, "_tractogram_data_version", None)
+        )
+        mw.save_file_action.setEnabled(has_streamlines and not measuring_length)
+        mw.save_selected_action.setEnabled(has_streamlines and has_selection and not measuring_length)
         mw.save_density_map_action.setEnabled(has_streamlines)
         mw.screenshot_action.setEnabled(has_any_data)
         mw.export_html_action.setEnabled(has_streamlines or has_image)
 
-        # Connectivity matrix requires both streamlines and parcellation
+        # Analysis Menu
         has_parcellation = mw.parcellation_data is not None
         mw.compute_connectivity_action.setEnabled(has_streamlines and has_parcellation)
+        mw.atlas_lut_action.setEnabled(has_parcellation and not session_busy)
+        mw.explore_matrix_action.setEnabled(has_streamlines and has_parcellation and not session_busy)
         mw.view_parcellation_action.setEnabled(has_streamlines and has_parcellation)
+        if getattr(mw, "recalc_parcellation_action", None) is not None:
+            mw.recalc_parcellation_action.setEnabled(has_streamlines and has_parcellation)
+        if getattr(mw, "open_surface_mapping_action", None) is not None:
+            mw.open_surface_mapping_action.setEnabled(
+                has_meshes and not session_busy and not mesh_loading
+            )
 
         # Edit Menu
         if mw.mesh_polyline_manager.active:
@@ -666,12 +913,21 @@ class ActionsManager:
                 ))
 
         # View Menu - Streamline Colors
+        if getattr(mw, "sample_map_action", None) is not None:
+            mw.sample_map_action.setEnabled(has_streamlines and not workers_busy and not session_busy)
         mw.color_default_action.setEnabled(has_streamlines)
         mw.color_orientation_action.setEnabled(has_streamlines)
+        mw.color_local_tangent_action.setEnabled(has_streamlines)
         mw.color_scalar_action.setEnabled(has_streamlines and has_scalars)
 
-        # Commands Menu
-        mw.clear_select_action.setEnabled(has_selection)
+        # Selection Actions (Edit Menu)
+        has_inversion = getattr(mw, "_inversion_active", False)
+        if getattr(mw, "invert_select_action", None) is not None:
+            mw.invert_select_action.setEnabled(
+                has_streamlines and (has_selection or has_inversion)
+            )
+        mw.clear_select_action.setEnabled(has_selection or has_inversion)
+        mw.commit_filters_action.setEnabled(has_streamlines and not measuring_length)
         mw.delete_select_action.setEnabled(has_selection)
         mw.increase_radius_action.setEnabled(has_streamlines)
         mw.decrease_radius_action.setEnabled(has_streamlines)
@@ -679,6 +935,18 @@ class ActionsManager:
         # Geometry Menu
         mw.geo_lines_action.setEnabled(has_streamlines)
         mw.geo_tubes_action.setEnabled(has_streamlines)
+        if getattr(mw, "streamline_thickness_action", None) is not None:
+            mw.streamline_thickness_action.setEnabled(has_streamlines)
+        if getattr(mw, "slice_slab_action", None) is not None:
+            slab_active = (
+                getattr(
+                    getattr(getattr(mw, "vtk_panel", None), "streamlines_manager", None),
+                    "slab_axis",
+                    None,
+                )
+                is not None
+            )
+            mw.slice_slab_action.setEnabled(has_streamlines and (has_image or slab_active))
         if has_meshes:
             mw.data_panel_manager.update_mesh_items()
         mw.data_panel_manager.update_polyline_properties()

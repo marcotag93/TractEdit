@@ -70,6 +70,14 @@ a = Analysis(
         'tractedit_pkg.logic.scalar_manager',
         'tractedit_pkg.logic.state_manager',
         'tractedit_pkg.ui',
+        'tractedit_pkg.ui.update_dialog',
+        'tractedit_pkg.updater',
+        'tractedit_pkg.updater.models',
+        'tractedit_pkg.updater.detect',
+        'tractedit_pkg.updater.assets',
+        'tractedit_pkg.updater.verify',
+        'tractedit_pkg.updater.staging',
+        'tractedit_pkg.updater.handoff',
         'tractedit_pkg.visualization',
         # PyQt6 modules
         'PyQt6.QtCore',
@@ -225,8 +233,8 @@ app = BUNDLE(
     info_plist={
         'CFBundleName': 'TractEdit',
         'CFBundleDisplayName': 'TractEdit',
-        'CFBundleVersion': '3.6.2',
-        'CFBundleShortVersionString': '3.6.2',
+        'CFBundleVersion': '3.8.0',
+        'CFBundleShortVersionString': '3.8.0',
         'NSHighResolutionCapable': True,
         'NSRequiresAquaSystemAppearance': False,
         'UTExportedTypeDeclarations': [{

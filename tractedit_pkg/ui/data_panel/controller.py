@@ -14,22 +14,29 @@ and check-state slots, opacity handling, and 4D image volume selection.
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING
 
 from PyQt6 import sip
-from PyQt6.QtCore import QMimeData, QSignalBlocker, Qt
-from PyQt6.QtGui import QDrag
+from PyQt6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QMimeData, QRectF, QSignalBlocker, Qt
+from PyQt6.QtGui import QColor, QDrag, QKeySequence, QPainter
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
+    QComboBox,
     QDockWidget,
     QDoubleSpinBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QSizePolicy,
     QSlider,
+    QSplitter,
+    QSplitterHandle,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -39,10 +46,12 @@ from PyQt6.QtWidgets import (
 from ...mesh.model import validate_mesh_parent
 from ...mesh.presentation import MESH_NORMAL_DENSITY_RANGE
 from ...utils import ColorMode, signals_blocked
+from ..elided_label import ElidedLabel
 from ..theme_manager import ThemeManager
 from ..tractogram_data import TractogramDataPanel
+from ..length_filter import LengthFilterPanel
 from .menus import DataPanelMenusMixin
-from .mesh_inspector import MeshInspectorMixin, _MeshTargetLabel
+from .mesh_inspector import MeshInspectorMixin
 from .tree import DataPanelTreeMixin
 
 if TYPE_CHECKING:
@@ -58,13 +67,184 @@ logger = logging.getLogger(__name__)
 
 class _DataTreeWidget(QTreeWidget):
     _MESH_MIME = "application/x-tractedit-mesh-id"
+    _RANGE_MODIFIERS = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
 
     def __init__(self, main_window: "MainWindow") -> None:
         super().__init__(main_window)
         self.mw = main_window
+        self._range_press = False
+        self.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
         self.setDragDropMode(QTreeWidget.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setAutoExpandDelay(700)
+
+    def selectedItems(self):
+        # Include selected rows temporarily hidden by the search.
+        model = self.selectionModel()
+        if model is None:
+            return []
+        return [
+            item
+            for index in model.selectedRows()
+            if (item := self.itemFromIndex(index)) is not None
+        ]
+
+    @staticmethod
+    def _is_data_row(item) -> bool:
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(data, dict):
+            return data.get("type") in {
+                "bundle", "image", "roi", "mesh", "mesh_polyline", "mesh_polygon",
+                "standalone_polyline", "odf_data", "odf_tunnel", "parcellation",
+                "parcellation_region", "tractogram_array",
+            }
+        parent = item.parent()
+        return parent is not None and parent.text(0) == "Scalars"
+
+    @staticmethod
+    def _subtree_items(item):
+        pending = [item]
+        while pending:
+            row = pending.pop()
+            yield row
+            pending.extend(row.child(i) for i in reversed(range(row.childCount())))
+
+    def selection_scope(self, item):
+        if item is None or item.isDisabled():
+            return []
+        if not item.childCount():
+            if not self._is_data_row(item):
+                return []
+            parent = item.parent()
+            return [parent.child(i) for i in range(parent.childCount())
+                    if self._is_data_row(parent.child(i))]
+        return [row for row in self._subtree_items(item) if self._is_data_row(row)]
+
+    def _range_items(self, anchor, target):
+        """Visit sibling branches, or the interval from a parent to its descendant."""
+        if anchor.parent() is target.parent():
+            parent = anchor.parent() or self.invisibleRootItem()
+            first, last = sorted((parent.indexOfChild(anchor), parent.indexOfChild(target)))
+            include_descendants = anchor.childCount() or target.childCount()
+            for i in range(first, last + 1):
+                row = parent.child(i)
+                if include_descendants:
+                    yield from self._subtree_items(row)
+                else:
+                    yield row
+            return
+        for first, last in ((anchor, target), (target, anchor)):
+            parent = last.parent()
+            while parent is not None and parent is not first:
+                parent = parent.parent()
+            if parent is first:
+                for row in self._subtree_items(first):
+                    yield row
+                    if row is last:
+                        return
+
+    def _select_range(self, target):
+        anchor = self.currentItem() or target
+        for row in (anchor, target):
+            if row is None or row.isDisabled():
+                return
+            if not row.childCount() and not self._is_data_row(row):
+                return
+        scope = [row for row in self._range_items(anchor, target)
+                 if not row.isDisabled() and self._is_data_row(row)]
+        if scope:
+            self._apply_selection(anchor, scope, True, current=target)
+
+    def select_scope(self, item, selected=None):
+        scope = self.selection_scope(item)
+        if not scope:
+            return
+        if selected is None:
+            selected = not all(row.isSelected() for row in scope)
+        self._apply_selection(item, scope, selected)
+
+    def _apply_selection(self, item, scope, selected, *, current=None):
+        changes = QItemSelection()
+        first = previous = None
+        for row in scope:
+            if row.isSelected() == selected:
+                continue
+            index = self.indexFromItem(row)
+            if previous is None:
+                first = index
+            elif index.parent() != previous.parent() or index.row() != previous.row() + 1:
+                changes.select(first, previous)
+                first = index
+            previous = index
+        if first is not None:
+            changes.select(first, previous)
+        flags = QItemSelectionModel.SelectionFlag
+        with signals_blocked(self):
+            if current is not None:
+                self.setCurrentItem(current, 0, flags.NoUpdate)
+            if not self._is_data_row(item):
+                item.setSelected(False)
+            self.selectionModel().select(changes, flags.Select if selected else flags.Deselect)
+        self.itemSelectionChanged.emit()
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            if not event.isAutoRepeat():
+                self.select_scope(self.currentItem())
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def preserve_context_selection(self, item):
+        return item.isSelected() or (
+            not self._is_data_row(item)
+            and any(row.isSelected() for row in self.selection_scope(item))
+        )
+
+    def mousePressEvent(self, event):
+        item = self.itemAt(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._range_press = event.modifiers() == self._RANGE_MODIFIERS
+            if self._range_press:
+                self._select_range(item)
+                event.accept()
+                return
+        if event.button() == Qt.MouseButton.RightButton:
+            if item is not None and self.preserve_context_selection(item):
+                self.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+        if (item is None and event.button() == Qt.MouseButton.LeftButton
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            self.selectionModel().clearCurrentIndex()
+
+    def mouseReleaseEvent(self, event):
+        if self._range_press and event.button() == Qt.MouseButton.LeftButton:
+            self._range_press = False
+            event.accept()
+            return
+        manager = getattr(self.mw, "data_panel_manager", None)
+        if manager is not None:
+            manager._in_mouse_release = True
+            manager._bundle_check_changed = False
+        try:
+            super().mouseReleaseEvent(event)
+        finally:
+            if manager is not None:
+                manager._in_mouse_release = False
+                manager._bundle_check_changed = False
+
+    def mouseDoubleClickEvent(self, event):
+        item = self.itemAt(event.position().toPoint())
+        data = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        if isinstance(data, dict) and data.get("type") in (
+            "length_filter",
+            "image_alignment",
+        ):
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mimeTypes(self) -> list[str]:
         return [self._MESH_MIME]
@@ -154,6 +334,82 @@ class _DataTreeWidget(QTreeWidget):
             event.accept()
 
 
+class _PillSplitterHandle(QSplitterHandle):
+    """Subtle hairline divider with a centered pill grip that highlights on hover/drag."""
+
+    def __init__(self, orientation: Qt.Orientation, parent: "_PillSplitter") -> None:
+        super().__init__(orientation, parent)
+        self._hovered = False
+        self._pressed = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def event(self, event) -> bool:
+        etype = event.type()
+        if etype == QEvent.Type.HoverEnter:
+            self._hovered = True
+            self.update()
+        elif etype == QEvent.Type.HoverLeave:
+            self._hovered = False
+            self.update()
+        return super().event(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = False
+            self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        splitter = self.splitter()
+        is_dark = bool(getattr(splitter, "_is_dark", False))
+        bg, hairline, grip, focus = ThemeManager.splitter_colors(is_dark)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor(bg))
+        cy = self.height() // 2
+        painter.setPen(QColor(hairline))
+        painter.drawLine(0, cy, self.width(), cy)
+        pill_w = min(34.0, max(12.0, self.width() - 16.0))
+        pill_h = 3.5
+        pill = QRectF(
+            (self.width() - pill_w) / 2.0,
+            (self.height() - pill_h) / 2.0,
+            pill_w,
+            pill_h,
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        color = focus if (self._hovered or self._pressed) else grip
+        painter.setBrush(QColor(color))
+        painter.drawRoundedRect(pill, pill_h / 2.0, pill_h / 2.0)
+        painter.end()
+
+
+class _PillSplitter(QSplitter):
+    """Vertical splitter using a theme-aware pill grip handle."""
+
+    def __init__(self, orientation: Qt.Orientation, parent=None) -> None:
+        self._is_dark = False
+        super().__init__(orientation, parent)
+        self.setChildrenCollapsible(False)
+        self.setHandleWidth(10)
+
+    def createHandle(self) -> _PillSplitterHandle:
+        return _PillSplitterHandle(self.orientation(), self)
+
+    def set_dark_theme(self, is_dark: bool) -> None:
+        self._is_dark = bool(is_dark)
+        for index in range(self.count()):
+            handle = self.handle(index)
+            if handle is not None:
+                handle.update()
+
+
 class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMixin):
     """
     Manages the data panel dock widget and its tree view.
@@ -175,6 +431,7 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
             main_window: Reference to the parent MainWindow instance.
         """
         self.mw = main_window
+        self._bundle_check_changed = False
 
     def create_data_panel(self) -> None:
         """Creates the dockable panel for listing loaded data."""
@@ -191,8 +448,21 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
 
+        self._search_view = []
+        self.search = QLineEdit(container)
+        self.search.setObjectName("dataSearch")
+        self.search.setPlaceholderText("Filter data by name or region ID")
+        self.search.setAccessibleName("Filter loaded data")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.apply_search)
+        layout.addWidget(self.search)
+        self.empty_hint = QLabel("Open a file from File or drop it here to begin.")
+        self.empty_hint.setWordWrap(True)
+        layout.addWidget(self.empty_hint)
+
         # Tree Widget
         mw.data_tree_widget = _DataTreeWidget(mw)
+        mw.data_tree_widget.setObjectName("loadedDataTree")
         mw.data_tree_widget.setHeaderLabels(["Loaded Data"])
         mw.data_tree_widget.setMinimumWidth(200)
         mw.data_tree_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -201,15 +471,43 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
         )
         mw.data_tree_widget.itemChanged.connect(self.on_data_panel_item_changed)
         mw.data_tree_widget.itemSelectionChanged.connect(self.on_data_item_selected)
+        mw.data_tree_widget.itemClicked.connect(self.on_data_panel_item_clicked)
+        mw.data_tree_widget.itemExpanded.connect(self.on_data_panel_item_expanded)
+        mw.data_tree_widget.itemCollapsed.connect(self.on_data_panel_item_collapsed)
         mw.data_tree_widget.itemDoubleClicked.connect(
             self.on_data_panel_item_double_clicked
         )
 
         # Highlighting Style Sheet
-        mw.data_tree_widget.setStyleSheet(ThemeManager.tree_style(False))
+        theme_manager = getattr(mw, "theme_manager", None)
+        is_dark = theme_manager.is_dark_theme() if theme_manager is not None else False
+        tree_style = ThemeManager.tree_style(is_dark)
+        mw.data_tree_widget.setStyleSheet(tree_style)
 
-        layout.addWidget(mw.data_tree_widget)
+        splitter = _PillSplitter(Qt.Orientation.Vertical, container)
+        splitter.set_dark_theme(is_dark)
+        self.data_splitter = splitter
+        splitter.addWidget(mw.data_tree_widget)
+        layout.addWidget(splitter, 1)
+        self.active_roi = ElidedLabel()
+        self.active_roi.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.active_roi.hide()
+        layout.addWidget(self.active_roi)
+        self.roi_mode = QComboBox(container)
+        self.roi_mode.setAccessibleName("ROI logic mode")
+        for mode in ("none", "select", "include", "exclude"):
+            self.roi_mode.addItem("Logic mode: " + mode.title(), mode)
+        self.roi_mode.activated.connect(self._change_roi_mode)
+        self.roi_mode.hide()
+        layout.addWidget(self.roi_mode)
+        self.intersection = QToolButton(container)
+        self.intersection.setDefaultAction(mw.recalc_parcellation_action)
+        self.intersection.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.intersection.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.intersection.hide()
+        layout.addWidget(self.intersection)
         self.mesh_inspector = QTreeWidget(container)
+        self.mesh_inspector.setStyleSheet(tree_style)
         self.mesh_inspector.setHeaderLabel("Mesh properties")
         self.mesh_inspector.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.mesh_inspector.customContextMenuRequested.connect(
@@ -221,11 +519,12 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
         self.inspected_mesh_id = None
         self._inspected_layer = None
         self._component_states = {}
+        splitter.addWidget(self.mesh_inspector)
+        splitter.handle(1).setToolTip("Drag to resize Loaded Data and mesh properties")
         self.mesh_inspector.hide()
-        layout.addWidget(self.mesh_inspector)
         self.mesh_properties = QWidget(container)
         properties_layout = QVBoxLayout(self.mesh_properties)
-        self.mesh_target_label = _MeshTargetLabel()
+        self.mesh_target_label = ElidedLabel()
         self.mesh_target_label.setTextFormat(Qt.TextFormat.PlainText)
         self.mesh_target_label.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred,
@@ -279,7 +578,7 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
         self._polyline_callbacks = []
         self.polyline_properties = QWidget(container)
         polyline_layout = QVBoxLayout(self.polyline_properties)
-        self.polyline_target_label = _MeshTargetLabel()
+        self.polyline_target_label = ElidedLabel()
         self.polyline_target_label.setTextFormat(Qt.TextFormat.PlainText)
         polyline_layout.addWidget(self.polyline_target_label)
         self.polyline_color = QPushButton("Change color...")
@@ -316,17 +615,71 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
         layout.addWidget(self.polyline_properties)
         self.tractogram_data = TractogramDataPanel(mw, container)
         layout.addWidget(self.tractogram_data)
+        self.length_filter = LengthFilterPanel(mw, container, mw.data_tree_widget)
         mw.data_dock_widget.setWidget(container)
         mw.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, mw.data_dock_widget)
 
-    def on_data_item_selected(self) -> None:
+    def on_data_panel_item_clicked(self, item: QTreeWidgetItem, column: int) -> None:
+        if column != 0 or QApplication.keyboardModifiers() != Qt.KeyboardModifier.NoModifier:
+            return
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(data, dict):
+            return
+        itype = data.get("type")
+        if itype in ("length_filter", "image_alignment"):
+            item.setExpanded(not item.isExpanded())
+        elif itype == "image_alignment_option":
+            self._set_image_world_ras_slices(bool(data.get("world_ras")))
+        elif self.mw.trx_file_reference is not None and not (
+            self.mw._session_busy or self.mw._shutdown_requested
+        ):
+            if itype == "bundle":
+                if not getattr(self, "_bundle_check_changed", False):
+                    self.tractogram_data.use_groups((), filter_view=True)
+            elif itype == "tractogram_array" and data.get("association") == "membership":
+                self.tractogram_data.use_groups((data["name"],), filter_view=True)
+
+    def on_data_panel_item_expanded(self, item: QTreeWidgetItem) -> None:
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(data, dict) and data.get("type") == "length_filter":
+            self.length_filter.open()
+
+    def on_data_panel_item_collapsed(self, item: QTreeWidgetItem) -> None:
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(data, dict) and data.get("type") == "length_filter":
+            self.length_filter.close_dropdown()
+
+    def show_drawing_target(self, path) -> None:
+        info = self.mw.roi_layers.get(path)
+        self.active_roi.setVisible(info is not None)
+        if info is not None:
+            name = info.get("display_name") or os.path.basename(path)
+            self.active_roi.setText(f"✎ Active ROI: {name}")
+            self.active_roi.setToolTip(f"Drawing target: {path}")
+
+    def _change_roi_mode(self, index: int) -> None:
+        items = self.mw.data_tree_widget.selectedItems()
+        if len(items) == 1:
+            data = items[0].data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(data, dict) and data.get("type") == "roi":
+                self.mw._set_roi_logic_mode(data["path"], self.roi_mode.itemData(index))
+
+    def on_data_item_selected(self, *, update_drawing_target=True) -> None:
         """Updates the opacity slider based on the selected item."""
         mw = self.mw
         self.tractogram_data.sync()
         self.tractogram_data.hide()
         self.mesh_properties.hide()
         self.update_polyline_properties()
+        hover = getattr(mw, "scene_hover_controller", None)
+        if hover is not None:
+            hover.sync_tree_selection(allow_mesh_ping=update_drawing_target, render=True)
         items = mw.data_tree_widget.selectedItems()
+        self.roi_mode.hide()
+        if len(items) > 1:
+            self._show_mesh_inspector(None)
+            mw.opacity_slider.setEnabled(False)
+            return
         owner = items[0] if items else mw.data_tree_widget.currentItem()
         data = owner.data(0, Qt.ItemDataRole.UserRole) if owner is not None else None
         mesh_id = (
@@ -349,6 +702,16 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
             return
 
         item = items[0]
+
+        if isinstance(data, dict) and data.get("type") in (
+            "length_filter",
+            "length_filter_panel",
+            "image_information",
+            "image_alignment",
+            "image_alignment_option",
+        ):
+            mw.opacity_slider.setEnabled(False)
+            return
 
         if self.tractogram_data.select(item.data(0, Qt.ItemDataRole.UserRole)):
             mw.opacity_slider.setEnabled(False)
@@ -415,7 +778,15 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
                 mw.opacity_slider.setEnabled(True)
 
                 # Set as current drawing ROI
-                mw.current_drawing_roi = path
+                if update_drawing_target:
+                    mw.current_drawing_roi = path
+                state = mw.roi_states.get(path, {})
+                mode = next(
+                    (key for key in ("select", "include", "exclude") if state.get(key)),
+                    "none",
+                )
+                self.roi_mode.setCurrentIndex(self.roi_mode.findData(mode))
+                self.roi_mode.show()
                 if mw.vtk_panel:
                     status_msg = f"Selected ROI: {path}"
                     if mw.is_drawing_mode:
@@ -430,6 +801,9 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
             else:
                 mw.opacity_slider.setEnabled(False)
 
+            target = "ROI" if itype == "roi" else (itype or "").title()
+            mw.opacity_slider.setProperty("opacityTarget", target)
+            mw.opacity_slider.setToolTip(item.text(0))
             mw.opacity_slider.setValue(int(val * 100))
 
     def on_data_panel_item_double_clicked(
@@ -457,7 +831,7 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
             return
 
         items = mw.data_tree_widget.selectedItems()
-        if not items:
+        if len(items) != 1:
             return
         item = items[0]
         item_data = item.data(0, Qt.ItemDataRole.UserRole)
@@ -513,8 +887,9 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
             return
 
         if item_type == "surface_mapping":
-            if item_data.get("id") == mw.surface_mapping_manager.mesh_id:
-                mw.surface_mapping_manager.set_display("visible", is_checked)
+            owner = mw.surface_mapping_manager.for_mesh(item_data.get("id"))
+            if owner is not None:
+                owner.set_display("visible", is_checked)
             return
 
         if item_type in ("mesh", "mesh_component"):
@@ -549,6 +924,8 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
 
         try:
             if item_type == "bundle":
+                if getattr(self, "_in_mouse_release", False):
+                    self._bundle_check_changed = True
                 mw._toggle_bundle_visibility(is_checked)
 
             elif item_type == "image":
@@ -603,6 +980,17 @@ class DataPanelManager(DataPanelTreeMixin, DataPanelMenusMixin, MeshInspectorMix
         )
         if accepted:
             self._change_image_display(number - 1, False)
+
+    def _set_image_world_ras_slices(self, world_ras: bool) -> None:
+        mw = self.mw
+        if getattr(mw, "_session_busy", False) or getattr(
+            mw, "_shutdown_requested", False
+        ):
+            return
+        panel = getattr(mw, "vtk_panel", None)
+        display = getattr(panel, "slice_manager", None) if panel is not None else None
+        if display is not None:
+            display.set_world_ras_slices(world_ras)
 
     def _change_image_display(self, volume_index, rgb) -> None:
         mw = self.mw

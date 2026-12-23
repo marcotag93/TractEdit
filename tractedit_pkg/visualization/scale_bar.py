@@ -131,7 +131,7 @@ class ScaleBarActor:
         self._color = color
         self._font_size = font_size
         self._current_scale_mm: float = 1.0
-        self._current_width_pixels: int = target_width_pixels
+        self._current_width_pixels = float(target_width_pixels)
 
         # Create the line actor (scale bar)
         self._line_source = vtk.vtkLineSource()
@@ -240,14 +240,15 @@ class ScaleBarActor:
 
             # Clamp to reasonable range
             actual_width = max(30, min(150, actual_width))
+            physical_size = actual_width * world_per_pixel
 
             # Update if changed significantly
             if (
-                abs(nice_scale - self._current_scale_mm) > 1e-9
-                or abs(actual_width - self._current_width_pixels) > 1
+                physical_size != self._current_scale_mm
+                or actual_width != self._current_width_pixels
             ):
-                self._current_scale_mm = nice_scale
-                self._current_width_pixels = int(actual_width)
+                self._current_scale_mm = physical_size
+                self._current_width_pixels = actual_width
                 self._update_geometry()
 
         except (RuntimeError, ValueError, AttributeError, ZeroDivisionError) as e:
@@ -315,6 +316,7 @@ class ScaleBarManager:
         self._cameras: Dict[str, vtk.vtkCamera] = {}
         self._initialized = False
         self._camera_observers = {}
+        self._resize_observers = []
 
     def initialize(
         self,
@@ -366,6 +368,12 @@ class ScaleBarManager:
             self._camera_observers[view] = self._cameras[view].AddObserver(
                 "ModifiedEvent", lambda obj, event, view=view: self.update_view(view)
             )
+            window = self._renderers[view].GetRenderWindow()
+            if window is not None:
+                tag = window.AddObserver(
+                    "WindowResizeEvent", lambda obj, event, v=view: self.update_view(v)
+                )
+                self._resize_observers.append((window, tag))
 
         self._initialized = True
         logger.debug("Scale bars initialized for all 2D views")
@@ -415,6 +423,9 @@ class ScaleBarManager:
         for view, observer in self._camera_observers.items():
             self._cameras[view].RemoveObserver(observer)
         self._camera_observers.clear()
+        for window, tag in self._resize_observers:
+            window.RemoveObserver(tag)
+        self._resize_observers.clear()
         self._scale_bars.clear()
         self._renderers.clear()
         self._cameras.clear()

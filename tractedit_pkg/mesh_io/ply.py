@@ -114,6 +114,8 @@ def _check_ply_header(
                     raise MeshLoadError("Invalid PLY property declaration")
             except (KeyError, UnicodeDecodeError) as error:
                 raise MeshLoadError("Unsupported PLY property type") from error
+            if element.name == b"face" and prop.name == b"vertex_index":
+                prop.name = b"vertex_indices"
             list_property = element.name == b"face" and prop.name in (
                 b"vertex_indices",
                 b"texcoord",

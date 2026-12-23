@@ -62,12 +62,20 @@ _ROI_HISTORY_SCAN_ITEMS = 262144
 
 
 def retain_polyline_history(mw) -> None:
+    undo_before = len(getattr(mw, "unified_undo_stack", ()))
+    redo_before = len(getattr(mw, "unified_redo_stack", ()))
     for name in ("unified_undo_stack", "unified_redo_stack"):
         retained = [
             action for action in getattr(mw, name, ())
             if action.get("action_type") == ActionType.POLYLINE_EDIT
         ]
         setattr(mw, name, retained)
+    offset = getattr(mw, "_clean_undo_offset", None)
+    if offset is not None and (
+        (offset > 0 and len(getattr(mw, "unified_undo_stack", ())) != undo_before)
+        or (offset < 0 and len(getattr(mw, "unified_redo_stack", ())) != redo_before)
+    ):
+        mw._clean_undo_offset = None
 
 
 def _different_elements(first: np.ndarray, second: np.ndarray) -> np.ndarray:
@@ -189,12 +197,17 @@ class StateManager:
         })
         if len(destination) > MAX_STACK_LEVELS:
             destination.pop(0)
+        record_step = getattr(mw, "_record_history_step", None)
+        if callable(record_step):
+            record_step(undo=undo)
 
         if undo:
             mw.manual_visible_indices.update(deleted_indices)
             force_auto_skip = self._should_force_auto_skip_for_undo_redo()
             if force_auto_skip:
                 mw._skip_user_disabled = False
+                if hasattr(mw, "_skip_user_override"):
+                    mw._skip_user_override = False
             mw.roi_manager.apply_logic_filters(recalculate_skip=force_auto_skip)
             status = "Undone: Restored"
         else:
@@ -226,13 +239,23 @@ class StateManager:
         rectangle = getattr(panel, "rectangle_params_per_roi", {}).get(roi_name)
         return deepcopy(sphere), deepcopy(rectangle)
 
-    def _capture_roi_baseline(self, roi_name: str) -> Optional[Dict[str, Any]]:
+    def _capture_roi_baseline(self, roi_name: str, bounds=None) -> Optional[Dict[str, Any]]:
         if roi_name not in self.mw.roi_layers:
             return None
         data = self.mw.roi_layers[roi_name]["data"]
+        if bounds is not None:
+            if len(bounds) != data.ndim or any(
+                not isinstance(box, slice) or box.step not in (None, 1)
+                for box in bounds
+            ):
+                raise ValueError("ROI modification bounds must be unit-step slices.")
+            bounds = tuple(
+                slice(*box.indices(dim)) for box, dim in zip(bounds, data.shape)
+            )
         sphere, rectangle = self._roi_parameters(roi_name)
         return {
-            "data_snapshot": data.copy(),
+            "data_snapshot": (data if bounds is None else data[bounds]).copy(),
+            "bounds": bounds,
             "sphere_params": sphere,
             "rectangle_params": rectangle,
         }
@@ -255,12 +278,16 @@ class StateManager:
         old_snapshot = baseline.get("data_snapshot")
         if old_snapshot is None:
             return None
+        volume = data
+        bounds = baseline.get("bounds")
+        if bounds is not None:
+            data = volume[bounds]
         patch_item_bytes = np.dtype(np.int64).itemsize + data.dtype.itemsize
         use_snapshot = False
         if data.flags.c_contiguous:
             different = _different_elements(old_snapshot.ravel(), data.reshape(-1))
             changed_count = int(np.count_nonzero(different))
-            use_snapshot = changed_count * patch_item_bytes >= data.nbytes
+            use_snapshot = bounds is None and changed_count * patch_item_bytes >= data.nbytes
             changed_indices = (
                 np.empty(0, dtype=np.int64)
                 if use_snapshot
@@ -276,7 +303,7 @@ class StateManager:
                 local = np.flatnonzero(_different_elements(previous, current))
                 if local.size:
                     changed_count += len(local)
-                    if changed_count * patch_item_bytes >= data.nbytes:
+                    if bounds is None and changed_count * patch_item_bytes >= data.nbytes:
                         use_snapshot = True
                         changed_parts.clear()
                         break
@@ -297,11 +324,17 @@ class StateManager:
         }
         if not use_snapshot:
             old_values = np.asarray(old_snapshot.flat[changed_indices]).copy()
+            if bounds is not None and changed_count:
+                coordinates = np.unravel_index(changed_indices, data.shape)
+                changed_indices = np.ravel_multi_index(
+                    tuple(axis + box.start for axis, box in zip(coordinates, bounds)),
+                    volume.shape,
+                )
             action.update(
                 {
                     "voxel_indices": changed_indices,
                     "voxel_values": old_values,
-                    "data_shape": data.shape,
+                    "data_shape": volume.shape,
                 }
             )
         else:
@@ -309,9 +342,9 @@ class StateManager:
         return action
 
     @contextmanager
-    def roi_modification(self, roi_name: str) -> Iterator[None]:
+    def roi_modification(self, roi_name: str, bounds=None) -> Iterator[None]:
         """Record one exact, memory-bounded ROI modification."""
-        baseline = self._capture_roi_baseline(roi_name)
+        baseline = self._capture_roi_baseline(roi_name, bounds)
         try:
             yield
         finally:
@@ -322,6 +355,10 @@ class StateManager:
                     self.mw.unified_redo_stack.clear()
                     if len(self.mw.unified_undo_stack) > MAX_STACK_LEVELS:
                         self.mw.unified_undo_stack.pop(0)
+                    record_edit = getattr(self.mw, "_record_undoable_edit", None)
+                    if callable(record_edit):
+                        record_edit()
+                    self.mw._update_action_states()
 
     @batch_render(lambda self: self.mw.vtk_panel)
     def _apply_roi_action(
@@ -368,6 +405,9 @@ class StateManager:
         destination_stack.append(inverse)
         if len(destination_stack) > MAX_STACK_LEVELS:
             destination_stack.pop(0)
+        record_step = getattr(mw, "_record_history_step", None)
+        if callable(record_step):
+            record_step(undo=operation == "undone")
         self._restore_roi_parameters(
             roi_name,
             action.get("sphere_params"),
@@ -433,6 +473,9 @@ class StateManager:
         # Limit stack size
         if len(mw.unified_undo_stack) > MAX_STACK_LEVELS:
             mw.unified_undo_stack.pop(0)
+        record_edit = getattr(mw, "_record_undoable_edit", None)
+        if callable(record_edit):
+            record_edit()
 
     @batch_render(lambda self: self.mw.vtk_panel)
     def perform_clear_selection(self) -> None:
@@ -442,11 +485,16 @@ class StateManager:
         if mw.vtk_panel:
             mw.vtk_panel.update_radius_actor(visible=False)
 
-        if mw.selected_streamline_indices:
+        if (
+            mw.selected_streamline_indices
+            or getattr(mw, "_inversion_active", False) is True
+        ):
+            had_selection = bool(mw.selected_streamline_indices)
             mw.selected_streamline_indices = set()
-            mapping = getattr(mw, "surface_mapping_manager", None)
-            if mapping is not None:
-                mapping.selection_changed()
+            if had_selection:
+                mapping = getattr(mw, "surface_mapping_manager", None)
+                if mapping is not None:
+                    mapping.selection_changed()
 
             # Exit inversion mode and remove the cyan keeper contour.
             mw._inversion_active = False
@@ -565,8 +613,14 @@ class StateManager:
 
         if not isinstance(mode, ColorMode):
             return
+        current_action = {
+            ColorMode.DEFAULT: "color_default_action",
+            ColorMode.ORIENTATION: "color_orientation_action",
+            ColorMode.LOCAL_TANGENT: "color_local_tangent_action",
+            ColorMode.SCALAR: "color_scalar_action",
+        }[mw.current_color_mode]
         if not mw.tractogram_data:
-            mw.color_default_action.setChecked(True)
+            getattr(mw, current_action).setChecked(True)
             return
 
         # Handle scalar toolbar visibility
@@ -578,10 +632,7 @@ class StateManager:
                         "Coloring Error",
                         "No active scalar data loaded for streamlines.",
                     )
-                    if mw.current_color_mode == ColorMode.DEFAULT:
-                        mw.color_default_action.setChecked(True)
-                    elif mw.current_color_mode == ColorMode.ORIENTATION:
-                        mw.color_orientation_action.setChecked(True)
+                    getattr(mw, current_action).setChecked(True)
                     return
 
                 # Calculate range in scalar mode
@@ -592,13 +643,15 @@ class StateManager:
                 if mw.scalar_toolbar:
                     mw.scalar_toolbar.setVisible(True)
 
-            elif mode == ColorMode.DEFAULT or mode == ColorMode.ORIENTATION:
+            else:
                 if mw.scalar_toolbar:
                     mw.scalar_toolbar.setVisible(False)
 
                 mw.bundle_is_visible = True
 
             mw.current_color_mode = mode
+            if getattr(mw, "session_path", None):
+                mw._mark_dirty()
             if mw.vtk_panel:
                 mw.vtk_panel.update_main_streamlines_actor()
                 mw.vtk_panel.update_status(

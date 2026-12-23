@@ -32,9 +32,6 @@ import logging
 import importlib.resources
 import ctypes
 from tractedit_pkg.headless import _run_headless_conversion, _run_headless_density_map
-from PyQt6.QtWidgets import QApplication, QSplashScreen
-from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont
-from PyQt6.QtCore import Qt, QRect, QTimer
 
 # Configure Logging
 logging.basicConfig(
@@ -44,77 +41,6 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 logger = logging.getLogger(__name__)
-
-
-# ============================================================================
-# Splash Screen
-# ============================================================================
-
-
-class LoadingSplash(QSplashScreen):
-    """
-    Custom Splash Screen with a Progress Bar drawn at the bottom.
-    """
-
-    def __init__(self, pixmap, flags=Qt.WindowType.WindowStaysOnTopHint):
-        super().__init__(pixmap, flags)
-        self.progress = 0
-        self.message = "Initializing..."
-
-        # UI Settings
-        self.progress_height = 20
-        self.bar_color = QColor(135, 206, 250)  # progress bar color
-        self.text_color = QColor(135, 206, 250)  # progress bar text
-        self.setCursor(Qt.CursorShape.WaitCursor)
-
-    def mousePressEvent(self, event):
-        """Ignore mouse clicks to prevent splash from closing."""
-        event.ignore()
-
-    def keyPressEvent(self, event):
-        """Ignore keyboard input to prevent splash from closing."""
-        event.ignore()
-
-    def set_progress(self, value, message=None):
-        self.progress = value
-        if message:
-            self.message = message
-        self.repaint()  # Force a redraw
-        QApplication.processEvents()
-
-    def drawContents(self, painter: QPainter):
-
-        # Draw the Pixmap (Logo)
-        super().drawContents(painter)
-
-        # Setup Geometry
-        rect = self.rect()
-        text_space_height = 30
-
-        bar_y_pos = rect.height() - self.progress_height - text_space_height
-
-        bar_rect = QRect(
-            0,
-            bar_y_pos,
-            int(rect.width() * (self.progress / 100)),
-            self.progress_height,
-        )
-
-        text_rect = QRect(
-            0, rect.height() - text_space_height, rect.width(), text_space_height
-        )
-
-        # Draw Progress Bar
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self.bar_color)
-        painter.drawRect(bar_rect)
-
-        # Draw Loading Text
-        painter.setPen(self.text_color)
-        painter.setFont(QFont("Arial", 10, QFont.Weight.Bold))
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self.message)
-
-
 
 
 # ============================================================================
@@ -143,11 +69,13 @@ def main() -> None:
     if any(flag in options for flag in ("--version", "-V", "-v")):
         _sep = "=" * 60
         print(_sep)
-        print("TractEdit ")
+        print("TractEdit")
         print(f"Version: {_version}")
-        print("Author: Marco Tagliaferri, PhD Candidate ")
+        print("Author: Marco Tagliaferri, PhD")
         print("Center for Mind/Brain Sciences (CIMeC), University of Trento, Italy")
+        print("https://tractedit.org")
         print("https://github.com/marcotag93/TractEdit")
+        print("<marco.tagliaferri@unitn.it>  <marco.tagliaferri93@gmail.com>")
         print(_sep)
         sys.exit(0)
 
@@ -156,15 +84,47 @@ def main() -> None:
 
     parser = build_argument_parser()
     args = parser.parse_args()
+    filtered = bool(args.include_roi or args.exclude_roi or args.min_length is not None)
+    export = (args.convert_to or args.density_map or args.stats_json or args.centroid
+              or args.medoid or args.connectivity_out)
+    gui_options = args.roi_paths or args.roi or args.radius
+    if filtered and not export:
+        parser.error("ROI and length filters require a headless output.")
+    if bool(args.atlas) != bool(args.connectivity_out):
+        parser.error("Use --atlas and --connectivity-out together.")
+    if export and gui_options:
+        parser.error("Use --include-roi or --exclude-roi for headless filtering.")
+    if args.verify_session:
+        if args.bundle or args.anat or gui_options:
+            parser.error("Specify the session as the sole input to --verify-session.")
+        from tractedit_pkg.session.io import read_session
+
+        try:
+            read_session(args.verify_session)
+        except Exception as exc:
+            parser.exit(1, f"Session verification failed: {exc}\n")
+        print(f"Verified session: {args.verify_session}")
+        sys.exit(0)
+    if export and not args.bundle:
+        parser.error("A bundle is required for headless export.")
     if args.bundle and args.bundle.lower().endswith(SESSION_EXTENSION) and (
         args.anat or args.roi_paths or args.roi or args.radius
-        or args.convert_to or args.density_map
+        or export
     ):
         parser.error("Open a saved session on its own, without additional inputs or exports.")
 
+    if export and (filtered or args.stats_json or args.centroid or args.medoid or args.connectivity_out):
+        from tractedit_pkg.headless_batch import run_batch
+
+        try:
+            run_batch(args)
+        except Exception as exc:
+            parser.exit(1, f"Headless export failed: {exc}\n")
+        sys.exit(0)
+
     # Handle headless conversion mode
     if args.convert_to:
-        _run_headless_conversion(args.bundle, args.convert_to)
+        _run_headless_conversion(args.bundle, args.convert_to, args.anat)
         sys.exit(0)
 
     # Handle headless density map export
@@ -176,6 +136,11 @@ def main() -> None:
         args.bundle, args.anat = gui_document_paths(args.bundle, args.anat)
     except ValueError as error:
         parser.error(str(error))
+
+    from PyQt6.QtCore import Qt, QTimer
+    from PyQt6.QtGui import QIcon, QPixmap
+    from PyQt6.QtWidgets import QApplication
+    from tractedit_pkg.ui.splash import LoadingSplash
 
     # Windows: Set app ID for taskbar grouping
     myappid = "tractedit.app.gui"
@@ -197,11 +162,21 @@ def main() -> None:
     else:
         app = QApplication(sys.argv)
 
+    # Keep C LC_NUMERIC on "C" after QApplication init for VTK/OpenGL parsing.
+    import locale
+
+    try:
+        locale.setlocale(locale.LC_NUMERIC, "C")
+    except locale.Error:
+        pass
+
     # Linux: Set app identifiers for taskbar icon matching
     if sys.platform.startswith("linux"):
         app.setDesktopFileName("tractedit")
         app.setApplicationName("tractedit")
         app.setApplicationDisplayName("TractEdit")
+    else:
+        app.setApplicationName("TractEdit")
 
     # Splash screen and app icon
     splash = None

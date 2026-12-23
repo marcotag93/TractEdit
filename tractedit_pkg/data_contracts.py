@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 MeshCoordinateSystem = Literal["RAS", "LPS"]
 MeshCoordinateChoice = Literal["from_file", "RAS", "LPS"]
-MeshMetadataSource = Literal["ply_comments", "vtp_field_data", "obj_file"]
+MeshMetadataSource = Literal["ply_comments", "vtp_field_data", "obj_file", "gifti_surface", "freesurfer_surface"]
 MeshBounds = tuple[float, float, float, float, float, float]
 MeshComponent = Literal[
     "surface", "edges", "vertices", "bounding_box", "boundary_edges", "surface_normals",
@@ -69,6 +69,7 @@ class MeshSpaceMetadata(TypedDict):
     declarations: tuple[str, ...]
     status: Literal["missing", "valid", "unknown", "conflicting", "invalid"]
     coordinate_system: MeshCoordinateSystem | None
+    applied_affine: NotRequired[tuple[float, ...]]
 
 
 class MeshCoordinateProvenance(TypedDict):
@@ -105,6 +106,7 @@ class MeshLoadResult(TypedDict):
     verified_geometry_sha256: NotRequired[str]
     source_stamp: NotRequired[tuple[int, ...]]
     obj_texture_index: NotRequired[ObjTextureIndex]
+    cortical_metadata: NotRequired[dict[str, Any]]
 
 
 class SurfacePolygonRegion(TypedDict):
@@ -147,6 +149,9 @@ class MeshLayer(MeshCoordinates):
     obj_texture_index: NotRequired[ObjTextureIndex]
     texture: NotRequired["MeshTextureConfiguration"]
     texture_assets: NotRequired[dict[str, "MeshTextureAsset"]]
+    cortical_overlay: NotRequired[str | np.ndarray]
+    cortical_overlay_info: NotRequired[dict[str, Any]]
+    cortical_metadata: NotRequired[dict[str, Any]]
     polylines: NotRequired[list[MeshPolyline]]
 
 
@@ -263,6 +268,9 @@ class AnatomicalImageLoadResult(TypedDict):
     was_downsampled: bool
     mmap_image: Any
     reference_grid: ReferenceGrid
+    intensity_ranges: NotRequired[
+        tuple[tuple[float, float], tuple[float, float]] | None
+    ]
 
 
 class RoiLayer(TypedDict):

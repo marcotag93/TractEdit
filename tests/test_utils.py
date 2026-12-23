@@ -38,10 +38,8 @@ class TestColorModeEnum:
         """Verify SCALAR mode has expected integer value."""
         assert ColorMode.SCALAR.value == 2
 
-    def test_color_mode_count(self):
-        """Verify all three color modes exist."""
-        modes = list(ColorMode)
-        assert len(modes) == 3
+    def test_color_mode_local_tangent_value(self):
+        assert ColorMode.LOCAL_TANGENT.value == 3
 
     def test_color_mode_comparison(self):
         """Test that enum members can be compared correctly."""
@@ -184,3 +182,65 @@ class TestFormatTuple:
         """Format with zero precision (integers)."""
         result = format_tuple((1.6, 2.4), precision=0)
         assert result == "(2, 2)"
+
+
+def _set_comma_numeric_locale():
+    import locale
+
+    previous = locale.setlocale(locale.LC_NUMERIC, None)
+    for candidate in (
+        "it_IT.UTF-8",
+        "it_IT",
+        "de_DE.UTF-8",
+        "fr_FR.UTF-8",
+        "Italian_Italy.1252",
+        "Italian",
+    ):
+        try:
+            active = locale.setlocale(locale.LC_NUMERIC, candidate)
+        except locale.Error:
+            continue
+        if locale.localeconv().get("decimal_point") == ",":
+            return previous, active
+    locale.setlocale(locale.LC_NUMERIC, previous)
+    pytest.skip("No comma-decimal LC_NUMERIC locale available on host")
+
+
+def test_c_numeric_locale_restores_across_nesting_errors_and_threads():
+    import locale
+    import threading
+    from tractedit_pkg.locale_guard import c_numeric_locale
+
+    previous, active = _set_comma_numeric_locale()
+    try:
+        with c_numeric_locale():
+            assert locale.localeconv()["decimal_point"] == "."
+            with c_numeric_locale():
+                assert locale.localeconv()["decimal_point"] == "."
+            assert locale.localeconv()["decimal_point"] == "."
+        assert locale.setlocale(locale.LC_NUMERIC, None) == active
+
+        with pytest.raises(RuntimeError, match="boom"):
+            with c_numeric_locale():
+                assert locale.localeconv()["decimal_point"] == "."
+                raise RuntimeError("boom")
+        assert locale.setlocale(locale.LC_NUMERIC, None) == active
+
+        barrier = threading.Barrier(2)
+        seen = []
+
+        def worker():
+            with c_numeric_locale():
+                barrier.wait(timeout=5)
+                seen.append(locale.localeconv()["decimal_point"])
+                barrier.wait(timeout=5)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        assert seen == [".", "."]
+        assert locale.setlocale(locale.LC_NUMERIC, None) == active
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, previous)

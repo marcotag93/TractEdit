@@ -33,7 +33,8 @@ class MeshCoordinateError(ValueError):
 
 
 def mesh_space_metadata(
-    source: MeshMetadataSource, declarations: Sequence[str] | None
+    source: MeshMetadataSource, declarations: Sequence[str] | None,
+    *, applied_affine=None,
 ) -> MeshSpaceMetadata:
     """Interpret exact SPACE values; None denotes absence of the declaration.
 
@@ -41,7 +42,7 @@ def mesh_space_metadata(
     array. VTP requires exactly one value; repeated identical PLY comments agree.
     OBJ has no supported SPACE declaration and always requires an explicit choice.
     """
-    if source not in ("ply_comments", "vtp_field_data", "obj_file"):
+    if source not in ("ply_comments", "vtp_field_data", "obj_file", "gifti_surface", "freesurfer_surface"):
         raise ValueError("Unsupported mesh SPACE metadata source")
     if isinstance(declarations, str):
         raise TypeError("SPACE declarations must be a sequence of strings")
@@ -54,6 +55,15 @@ def mesh_space_metadata(
         "status": "missing",
         "coordinate_system": None,
     }
+    if source in ("gifti_surface", "freesurfer_surface"):
+        matrix = np.asarray(applied_affine, dtype=np.float64)
+        if (values != ("RAS",) or matrix.shape != (16,) or not np.isfinite(matrix).all()
+                or not np.array_equal(matrix[12:], [0, 0, 0, 1])
+                or np.linalg.matrix_rank(matrix.reshape(4, 4)[:3, :3]) != 3):
+            raise ValueError("Invalid cortical scanner RAS transform")
+        metadata["applied_affine"] = tuple(map(float, matrix))
+    elif applied_affine is not None:
+        raise ValueError("Unexpected embedded transform")
     if source == "obj_file":
         if values:
             raise ValueError("OBJ cannot declare SPACE metadata")
@@ -99,6 +109,8 @@ def resolve_mesh_coordinates(
     """Resolve millimetre coordinates without touching source vertices or T1w."""
     if choice not in ("from_file", "RAS", "LPS"):
         raise MeshCoordinateError("Choose From file, RAS (mm) or LPS (mm)")
+    if metadata["source"] in ("gifti_surface", "freesurfer_surface") and choice != "from_file":
+        raise MeshCoordinateError("Confirm the embedded surface transform.")
     if choice == "from_file":
         coordinate_system = metadata["coordinate_system"]
         if metadata["status"] != "valid" or coordinate_system not in ("RAS", "LPS"):
@@ -189,6 +201,10 @@ def create_mesh_layer(
         **(
             {"obj_texture_index": result["obj_texture_index"]}
             if "obj_texture_index" in result else {}
+        ),
+        **(
+            {"cortical_metadata": result["cortical_metadata"]}
+            if "cortical_metadata" in result else {}
         ),
     }
 

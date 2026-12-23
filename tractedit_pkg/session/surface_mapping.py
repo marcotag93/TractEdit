@@ -82,7 +82,9 @@ def validate_recipe(recipe: dict[str, Any] | None, state: dict[str, Any]) -> Non
         layer["id"] for layer in state.get("mesh_layers", [])
     }:
         raise SessionError("Surface mapping recipe references an unknown mesh")
-    if recipe["algorithm_version"] not in (LEGACY_ALGORITHM_VERSION, ALGORITHM_VERSION):
+    if recipe["algorithm_version"] not in (
+        LEGACY_ALGORITHM_VERSION, "surface-mapping-v2", ALGORITHM_VERSION
+    ):
         raise SessionError("Unsupported surface mapping recipe algorithm")
     try:
         if not isinstance(recipe["parameters"], dict):
@@ -124,6 +126,23 @@ def validate_recipe(recipe: dict[str, Any] | None, state: dict[str, Any]) -> Non
         raise SessionError("Invalid surface mapping recipe presentation")
 
 
+def validate_other_recipes(state):
+    from .io import SessionError
+
+    recipes = state["other_surface_mapping_recipes"]
+    if not isinstance(recipes, list) or not recipes or len(recipes) > len(state.get("mesh_layers", ())):
+        raise SessionError("Invalid multi-mesh mapping recipes")
+    primary = state.get("surface_mapping_recipe")
+    seen = {primary.get("mesh_id")} if isinstance(primary, dict) else set()
+    for recipe in recipes:
+        if not isinstance(recipe, dict):
+            raise SessionError("Invalid surface mapping recipe")
+        validate_recipe(recipe, state)
+        if recipe["mesh_id"] in seen:
+            raise SessionError("Duplicate mesh mapping recipe")
+        seen.add(recipe["mesh_id"])
+
+
 def restore_recipe(manager: SurfaceMappingManager, recipe: dict[str, Any] | None) -> None:
     if recipe is None:
         return
@@ -136,8 +155,9 @@ def restore_recipe(manager: SurfaceMappingManager, recipe: dict[str, Any] | None
     manager.recipe_ids = recipe["streamline_ids"].copy()
     manager.recipe_ids.flags.writeable = False
     manager.recipe_display = recipe["display"].copy()
-    # Surface-map controls have been removed; ignore legacy map visibility.
-    manager.recipe_display["map_enabled"] = False
+    if "endpoint_enabled" not in manager.recipe_display:
+        manager.recipe_display["map_enabled"] = False
+
     manager.recipe_display.setdefault(
         "endpoint_enabled", "endpoint_proximity" in manager.parameters.modes
     )

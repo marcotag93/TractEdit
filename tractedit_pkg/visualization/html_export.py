@@ -7,16 +7,22 @@ may be reduced to keep the single-file artifact safe for a web browser.
 from __future__ import annotations
 
 import base64
+import gzip
 import io
 import json
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Optional
 
 import nibabel as nib
 import numpy as np
 
 from ..reference_grid import validate_volume_geometry
+from ..streamline_maps import local_tangent_colors
+from ..tractogram_arrays import DataArray, _PALETTES, active_array
 from ..transactional_io import staged_output
+from ..utils import ColorMode
+from ._html_template import HTML_TEMPLATE
 
 if TYPE_CHECKING:
     from ..main_window import MainWindow
@@ -26,13 +32,16 @@ MESH_EXCLUSION_NOTE = "Visible surface meshes are excluded from this HTML export
 POLYLINE_EXCLUSION_NOTE = "Polyline annotations are excluded from this HTML export."
 
 DEFAULT_OPTIONS = {
-    "max_streamlines": 1000,
+    "max_streamlines": 2500,
     "streamline_step": 2,
     "max_streamline_points": 256,
     "image_quality": 85,
     "max_slice_size": 512,
+    "max_volume_dim": 192,
+    "max_volume_voxels": 4_500_000,
+    "max_reslice_size": 256,
     "include_slices": True,
-    "include_rois": True,
+    "include_rois": False,
     "max_rois": 64,
     "max_roi_triangles": 20_000,
     "max_total_roi_triangles": 50_000,
@@ -51,7 +60,9 @@ def export_to_html(
     try:
         _validate_options(opts)
         data = _collect_visualization_data(main_window, opts)
-        if not any((data["streamlines"], data["slices"], data["rois"])):
+        if not any(
+            (data["streamlines"], data["slices"], data.get("volume"), data["rois"])
+        ):
             logger.warning("No visible data to export.")
             return False
 
@@ -72,6 +83,9 @@ def _validate_options(options: dict[str, Any]) -> None:
         "streamline_step",
         "max_streamline_points",
         "max_slice_size",
+        "max_volume_dim",
+        "max_volume_voxels",
+        "max_reslice_size",
         "max_rois",
         "max_roi_triangles",
         "max_total_roi_triangles",
@@ -94,7 +108,9 @@ def _collect_visualization_data(
         "streamline_colors": [],
         "slices": {},
         "slice_positions": {},
+        "volume": None,
         "rois": [],
+        "camera": None,
         "metadata": {},
     }
 
@@ -109,20 +125,27 @@ def _collect_visualization_data(
         data["streamline_colors"] = colors
         data["metadata"]["num_streamlines"] = len(streamlines)
         data["metadata"]["total_streamlines"] = len(visible_indices)
+        data["metadata"].update(_streamline_display_metadata(main_window))
 
     if (
         options.get("include_slices", True)
         and getattr(main_window, "vtk_panel", None)
         and getattr(main_window, "image_is_visible", True)
     ):
-        slices, positions = _capture_slice_images(main_window, options)
-        data["slices"] = slices
-        data["slice_positions"] = positions
+        volume = _capture_anatomical_volume(main_window, options)
+        if volume is not None:
+            data["volume"] = volume
+            anat_path = getattr(main_window, "anatomical_image_path", None)
+            if isinstance(anat_path, (str, os.PathLike)) and str(anat_path):
+                data["metadata"]["anatomy_name"] = os.path.basename(str(anat_path))
 
     roi_layers = getattr(main_window, "roi_layers", {})
-    if options.get("include_rois", True) and roi_layers:
+    if options.get("include_rois", False) and roi_layers:
         data["rois"] = _collect_roi_data(main_window, options)
         data["metadata"]["num_rois"] = len(data["rois"])
+
+    data["camera"] = _capture_camera(main_window)
+    data["metadata"]["theme"] = _capture_theme(main_window)
 
     if any(
         layer["visible"] for layer in getattr(main_window, "mesh_layers", {}).values()
@@ -137,11 +160,190 @@ def _collect_visualization_data(
     return data
 
 
+def _default_hue_palette() -> np.ndarray:
+    """Return the 256-entry blue-to-red HSV palette matching VTK SetHueRange(0.667, 0)."""
+    t = np.linspace(0.0, 1.0, 256, dtype=np.float64)
+    h6 = (0.667 * (1.0 - t)) * 6.0
+    sector = np.floor(h6).astype(np.int64) % 6
+    frac = h6 - np.floor(h6)
+    rgb = np.zeros((256, 3), dtype=np.float64)
+    for idx in range(6):
+        mask = sector == idx
+        if not np.any(mask):
+            continue
+        f = frac[mask]
+        if idx == 0:
+            rgb[mask] = np.column_stack((np.ones_like(f), f, np.zeros_like(f)))
+        elif idx == 1:
+            rgb[mask] = np.column_stack((1.0 - f, np.ones_like(f), np.zeros_like(f)))
+        elif idx == 2:
+            rgb[mask] = np.column_stack((np.zeros_like(f), np.ones_like(f), f))
+        elif idx == 3:
+            rgb[mask] = np.column_stack((np.zeros_like(f), 1.0 - f, np.ones_like(f)))
+        elif idx == 4:
+            rgb[mask] = np.column_stack((f, np.zeros_like(f), np.ones_like(f)))
+        else:
+            rgb[mask] = np.column_stack((np.ones_like(f), np.zeros_like(f), 1.0 - f))
+    return np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _resolve_scalar_context(
+    main_window: "MainWindow",
+) -> Optional[dict[str, Any]]:
+    """Resolve active scalar source, palette, and display bounds without VTK."""
+    if getattr(main_window, "current_color_mode", None) != ColorMode.SCALAR:
+        return None
+    active_scalar = getattr(main_window, "active_scalar_name", None)
+    if not active_scalar:
+        return None
+    tractogram = getattr(main_window, "tractogram_data", None)
+    field = active_array(main_window)
+    scalar_seq = None
+    is_per_streamline = False
+    component = 0
+    colormap = None
+    title = str(active_scalar)
+
+    if field is not None:
+        scalar_seq = field
+        is_per_streamline = field.association == "streamline"
+        display = getattr(main_window, "scalar_display", None) or {}
+        component = int(display.get("component", 0))
+        colormap = display.get("colormap")
+        title = f"{active_scalar} \u00b7 component {component + 1}"
+    else:
+        per_point = getattr(main_window, "scalar_data_per_point", None)
+        if per_point and active_scalar in per_point:
+            scalar_seq = per_point[active_scalar]
+        elif (
+            tractogram is not None
+            and hasattr(tractogram, "data_per_vertex")
+            and active_scalar in tractogram.data_per_vertex
+        ):
+            scalar_seq = tractogram.data_per_vertex[active_scalar]
+        elif (
+            tractogram is not None
+            and hasattr(tractogram, "data_per_streamline")
+            and active_scalar in tractogram.data_per_streamline
+        ):
+            scalar_seq = tractogram.data_per_streamline[active_scalar]
+            is_per_streamline = True
+
+    if scalar_seq is None:
+        return None
+
+    vmin = float(getattr(main_window, "scalar_min_val", 0.0))
+    vmax = float(getattr(main_window, "scalar_max_val", 1.0))
+    if not (np.isfinite(vmin) and np.isfinite(vmax)):
+        vmin, vmax = 0.0, 1.0
+    if vmin == vmax:
+        vmin, vmax = vmin - 0.5, vmax + 0.5
+    elif vmin > vmax:
+        vmin, vmax = vmax, vmin
+
+    if colormap in _PALETTES:
+        palette = np.frombuffer(_PALETTES[colormap], dtype=np.uint8).reshape(256, 3)
+    else:
+        palette = _default_hue_palette()
+
+    return {
+        "seq": scalar_seq,
+        "is_per_streamline": is_per_streamline,
+        "component": component,
+        "vmin": vmin,
+        "vmax": vmax,
+        "palette": palette,
+        "title": title,
+    }
+
+
+def _map_scalars_to_rgb(
+    values: np.ndarray, vmin: float, vmax: float, palette: np.ndarray
+) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    finite = np.isfinite(arr)
+    span = max(vmax - vmin, 1e-12)
+    norm = np.clip((np.where(finite, arr, vmin) - vmin) / span, 0.0, 1.0)
+    idx = np.rint(norm * 255.0).astype(np.int64)
+    colors = palette[idx].copy()
+    if not finite.all():
+        colors[~finite] = (128, 128, 128)
+    return colors
+
+
+def _streamline_display_metadata(main_window: "MainWindow") -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    bundle_path = getattr(main_window, "original_trk_path", None)
+    if isinstance(bundle_path, (str, os.PathLike)) and str(bundle_path):
+        meta["bundle_name"] = os.path.basename(str(bundle_path))
+
+    raw_opacity = getattr(main_window, "bundle_opacity", 1.0)
+    if (
+        isinstance(raw_opacity, (int, float))
+        and not isinstance(raw_opacity, bool)
+        and np.isfinite(raw_opacity)
+    ):
+        meta["bundle_opacity"] = float(np.clip(raw_opacity, 0.0, 1.0))
+    else:
+        meta["bundle_opacity"] = 1.0
+
+    mode = getattr(main_window, "current_color_mode", ColorMode.ORIENTATION)
+    if mode == ColorMode.LOCAL_TANGENT:
+        meta["color_mode"] = "local_tangent"
+        meta["color_mode_label"] = "Local Orientation (DEC)"
+    elif mode == ColorMode.SCALAR:
+        ctx = _resolve_scalar_context(main_window)
+        if ctx is not None:
+            meta["color_mode"] = "scalar"
+            meta["color_mode_label"] = f"Scalar \u00b7 {ctx['title']}"
+            pal = ctx["palette"]
+            stop_idx = np.linspace(0, 255, 9, dtype=np.int64)
+            meta["scalar_legend"] = {
+                "title": ctx["title"],
+                "vmin": ctx["vmin"],
+                "vmax": ctx["vmax"],
+                "stops": [f"rgb({int(r)},{int(g)},{int(b)})" for r, g, b in pal[stop_idx]],
+            }
+        else:
+            meta["color_mode"] = "orientation"
+            meta["color_mode_label"] = "Orientation (Endpoints)"
+    elif mode == ColorMode.DEFAULT:
+        meta["color_mode"] = "default"
+        meta["color_mode_label"] = "Greyscale"
+    else:
+        meta["color_mode"] = "orientation"
+        meta["color_mode_label"] = "Orientation (Endpoints)"
+
+    tractogram = getattr(main_window, "tractogram_data", None)
+    if tractogram is not None:
+        lengths = getattr(tractogram, "_lengths", None)
+        vertices = (
+            int(lengths.sum(dtype=np.int64))
+            if lengths is not None
+            else sum(len(line) for line in tractogram)
+        )
+        ext = str(getattr(main_window, "original_file_extension", "") or "").lower()
+        if not ext and isinstance(bundle_path, (str, os.PathLike)):
+            ext = os.path.splitext(str(bundle_path))[1].lower()
+        coords = (
+            "RAS (mm), assumed; source convention unverified"
+            if ext in (".vtk", ".vtp")
+            else "RAS (mm)"
+        )
+        meta["bundle_info"] = {
+            "source_streamlines": len(tractogram),
+            "visible_streamlines": len(getattr(main_window, "visible_indices", ())),
+            "vertices": vertices,
+            "coordinates": coords,
+        }
+    return meta
+
+
 def _subsample_streamlines(
     main_window: "MainWindow", options: dict[str, Any]
-) -> tuple[list[list[list[float]]], list[list[int]]]:
+) -> tuple[list[list[list[float]]], list[Any]]:
     """Return a deterministic, endpoint-preserving bounded subset."""
-    max_streamlines = options.get("max_streamlines", 1000)
+    max_streamlines = options.get("max_streamlines", 2500)
     point_step = options.get("streamline_step", 2)
     max_points = options.get("max_streamline_points", 256)
     visible_indices = sorted(main_window.visible_indices)
@@ -154,8 +356,11 @@ def _subsample_streamlines(
     else:
         selected_indices = visible_indices
 
+    color_mode = getattr(main_window, "current_color_mode", ColorMode.ORIENTATION)
+    scalar_ctx = _resolve_scalar_context(main_window) if color_mode == ColorMode.SCALAR else None
+
     streamlines: list[list[list[float]]] = []
-    colors: list[list[int]] = []
+    colors: list[Any] = []
     for index in selected_indices:
         original = np.asarray(main_window.tractogram_data[index])
         if original.ndim != 2 or original.shape[1] != 3 or len(original) < 2:
@@ -170,15 +375,385 @@ def _subsample_streamlines(
         streamline = original[point_indices]
         streamlines.append(streamline.tolist())
 
-        direction = np.abs(original[-1] - original[0]).astype(np.float64)
-        norm = np.linalg.norm(direction)
-        if norm > 0:
-            direction /= norm
-            colors.append(np.rint(direction * 255).astype(int).tolist())
+        if color_mode == ColorMode.DEFAULT:
+            colors.append([204, 204, 204])
+        elif color_mode == ColorMode.LOCAL_TANGENT:
+            offsets = np.array([0, len(original)], dtype=np.int64)
+            vert_rgb = local_tangent_colors(
+                np.asarray(original, dtype=np.float32), offsets
+            )
+            colors.append(vert_rgb[point_indices].astype(int).tolist())
+        elif scalar_ctx is not None:
+            try:
+                seq = scalar_ctx["seq"]
+                comp = scalar_ctx["component"]
+                if isinstance(seq, DataArray):
+                    vals = seq.gather([index], comp)
+                else:
+                    vals = np.asarray(seq[index])
+                    if not scalar_ctx["is_per_streamline"] and vals.ndim > 1:
+                        vals = vals.reshape(len(vals), -1)[:, 0]
+                if scalar_ctx["is_per_streamline"]:
+                    rgb = _map_scalars_to_rgb(
+                        np.asarray(vals).reshape(-1)[:1],
+                        scalar_ctx["vmin"],
+                        scalar_ctx["vmax"],
+                        scalar_ctx["palette"],
+                    )
+                    colors.append(rgb[0].astype(int).tolist())
+                else:
+                    vals_1d = np.asarray(vals).reshape(-1)
+                    rgb = _map_scalars_to_rgb(
+                        vals_1d[point_indices],
+                        scalar_ctx["vmin"],
+                        scalar_ctx["vmax"],
+                        scalar_ctx["palette"],
+                    )
+                    colors.append(rgb.astype(int).tolist())
+            except (IndexError, ValueError, TypeError):
+                colors.append([128, 128, 128])
         else:
-            colors.append([200, 200, 200])
+            direction = np.abs(original[-1] - original[0]).astype(np.float64)
+            norm = np.linalg.norm(direction)
+            if np.isfinite(norm) and norm > 0:
+                direction /= norm
+                colors.append(np.rint(direction * 255).astype(int).tolist())
+            else:
+                colors.append([200, 200, 200])
 
     return streamlines, colors
+
+
+def _capture_theme(main_window: "MainWindow") -> str:
+    theme_mgr = getattr(main_window, "theme_manager", None)
+    is_dark_fn = getattr(theme_mgr, "is_dark_theme", None)
+    if callable(is_dark_fn):
+        try:
+            return "dark" if bool(is_dark_fn()) else "light"
+        except Exception:
+            return "dark"
+    return "dark"
+
+
+def _capture_camera(main_window: "MainWindow") -> Optional[dict[str, Any]]:
+    """Capture the live 3D VTK camera only when exported scene actors exist."""
+    panel = getattr(main_window, "vtk_panel", None)
+    if panel is None:
+        return None
+    has_live_exported_actor = (
+        getattr(panel, "streamlines_actor", None) is not None
+        or getattr(panel, "axial_slice_actor", None) is not None
+    )
+    if not has_live_exported_actor:
+        return None
+    scene = getattr(panel, "scene", None)
+    get_cam = getattr(scene, "GetActiveCamera", None)
+    if not callable(get_cam):
+        return None
+    cam = get_cam()
+    if cam is None:
+        return None
+    try:
+        pos = np.asarray(cam.GetPosition(), dtype=np.float64)
+        fp = np.asarray(cam.GetFocalPoint(), dtype=np.float64)
+        up = np.asarray(cam.GetViewUp(), dtype=np.float64)
+        view_angle = float(cam.GetViewAngle())
+        parallel = bool(cam.GetParallelProjection())
+        parallel_scale = float(cam.GetParallelScale())
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if (
+        pos.shape != (3,)
+        or fp.shape != (3,)
+        or up.shape != (3,)
+        or not (np.all(np.isfinite(pos)) and np.all(np.isfinite(fp)) and np.all(np.isfinite(up)))
+        or not np.isfinite(view_angle)
+        or not np.isfinite(parallel_scale)
+    ):
+        return None
+    dist = float(np.linalg.norm(pos - fp))
+    up_norm = float(np.linalg.norm(up))
+    if dist <= 1e-6 or up_norm <= 1e-6:
+        return None
+    return {
+        "position": pos.tolist(),
+        "focal_point": fp.tolist(),
+        "view_up": (up / up_norm).tolist(),
+        "view_angle": view_angle,
+        "parallel_projection": parallel,
+        "parallel_scale": parallel_scale,
+    }
+
+
+def _bounded_volume_shape(
+    src_shape: tuple[int, int, int], max_dim: int, max_voxels: int
+) -> tuple[int, int, int]:
+    scale = min(1.0, float(max_dim) / float(max(src_shape)))
+    target = tuple(max(1, min(d, int(round(d * scale)))) for d in src_shape)
+    total = target[0] * target[1] * target[2]
+    if total > max_voxels:
+        scale *= (float(max_voxels) / float(total)) ** (1.0 / 3.0)
+        target = tuple(max(1, min(d, int(round(d * scale)))) for d in src_shape)
+        while target[0] * target[1] * target[2] > max_voxels:
+            largest = int(np.argmax(target))
+            if target[largest] <= 1:
+                break
+            mutable = list(target)
+            mutable[largest] -= 1
+            target = (mutable[0], mutable[1], mutable[2])
+    return target
+
+
+def _capture_anatomical_volume(
+    main_window: "MainWindow", options: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    """Pack a bounded, affine-exact anatomical volume for 3D and 2D browser slicing."""
+    image_data = getattr(main_window, "anatomical_image_data", None)
+    affine = getattr(main_window, "anatomical_image_affine", None)
+    if image_data is None or affine is None:
+        return None
+    validate_volume_geometry(image_data, affine, "Anatomical image", allow_rgb=True)
+
+    from ..image_volume import compute_scalar_intensity_ranges, rgb_display_values
+    from . import coordinates
+
+    affine_f64 = np.asarray(affine, dtype=np.float64)
+    src_shape = (int(image_data.shape[0]), int(image_data.shape[1]), int(image_data.shape[2]))
+    max_dim = int(options.get("max_volume_dim", DEFAULT_OPTIONS["max_volume_dim"]))
+    max_voxels = int(options.get("max_volume_voxels", DEFAULT_OPTIONS["max_volume_voxels"]))
+    max_reslice = int(options.get("max_reslice_size", DEFAULT_OPTIONS["max_reslice_size"]))
+    target_shape = _bounded_volume_shape(src_shape, max_dim, max_voxels)
+
+    ratios = np.array(
+        [src_shape[i] / target_shape[i] for i in range(3)], dtype=np.float64
+    )
+    sub_to_src = np.eye(4, dtype=np.float64)
+    sub_to_src[0, 0], sub_to_src[1, 1], sub_to_src[2, 2] = ratios
+    sub_to_src[:3, 3] = 0.5 * (ratios - 1.0)
+    export_affine = affine_f64 @ sub_to_src
+    inv_export_affine = np.linalg.inv(export_affine)
+
+    panel = getattr(main_window, "vtk_panel", None)
+    slice_mgr = getattr(panel, "slice_manager", None)
+
+    is_rgb = image_data.ndim == 4 and image_data.shape[-1] == 3
+    wl_u8: Optional[list[float]] = None
+    auto_wl_u8: Optional[list[float]] = None
+    enc_range: Optional[list[float]] = None
+    intensity_range: Optional[list[float]] = None
+
+    if is_rgb:
+        rgb_src = rgb_display_values(image_data)
+        if target_shape != src_shape:
+            from scipy.ndimage import zoom
+
+            factors = tuple(target_shape[i] / src_shape[i] for i in range(3))
+            channels = [
+                np.rint(
+                    np.clip(
+                        zoom(
+                            rgb_src[..., ch].astype(np.float32),
+                            factors,
+                            order=1,
+                            mode="nearest",
+                            grid_mode=True,
+                            prefilter=False,
+                        ),
+                        0.0,
+                        255.0,
+                    )
+                ).astype(np.uint8)
+                for ch in range(3)
+            ]
+            vol_u8 = np.ascontiguousarray(np.stack(channels, axis=-1), dtype=np.uint8)
+        else:
+            vol_u8 = np.ascontiguousarray(rgb_src, dtype=np.uint8)
+        channels_count = 3
+    else:
+        ranges = getattr(slice_mgr, "intensity_ranges", None) or {}
+        if "Auto" in ranges and "Min/Max" in ranges:
+            auto_range = tuple(float(v) for v in ranges["Auto"])
+            full_range = tuple(float(v) for v in ranges["Min/Max"])
+        else:
+            auto_range, full_range = compute_scalar_intensity_ranges(image_data)
+        auto_lo, auto_hi = auto_range
+        full_lo, full_hi = full_range
+
+        active_wl = getattr(slice_mgr, "window_level", None)
+        if (
+            active_wl is not None
+            and len(active_wl) == 2
+            and np.isfinite(active_wl[0])
+            and np.isfinite(active_wl[1])
+            and float(active_wl[0]) > 0.0
+        ):
+            w_val, l_val = float(active_wl[0]), float(active_wl[1])
+        else:
+            w_val = max(auto_hi - auto_lo, 1e-6)
+            l_val = 0.5 * (auto_hi + auto_lo)
+
+        wl_lo, wl_hi = l_val - 0.5 * w_val, l_val + 0.5 * w_val
+        base_lo = min(auto_lo, wl_lo)
+        base_hi = max(auto_hi, wl_hi)
+        margin = 0.1 * max(base_hi - base_lo, 1e-6)
+        enc_lo = max(full_lo, base_lo - margin) if full_lo < base_lo else base_lo
+        enc_hi = min(full_hi, base_hi + margin) if full_hi > base_hi else base_hi
+        if not np.isfinite(enc_lo) or not np.isfinite(enc_hi) or enc_hi <= enc_lo:
+            enc_lo, enc_hi = base_lo, base_lo + max(base_hi - base_lo, 1.0)
+        span = enc_hi - enc_lo
+
+        if target_shape != src_shape:
+            from scipy.ndimage import zoom
+
+            src_f32 = np.asarray(image_data, dtype=np.float32)
+            if not np.isfinite(src_f32).all():
+                src_f32 = np.where(np.isfinite(src_f32), src_f32, float(enc_lo))
+            factors = tuple(target_shape[i] / src_shape[i] for i in range(3))
+            resampled = zoom(
+                src_f32,
+                factors,
+                order=1,
+                mode="nearest",
+                grid_mode=True,
+                prefilter=False,
+            )
+            scaled = np.clip((resampled - enc_lo) / span, 0.0, 1.0)
+            vol_u8 = np.ascontiguousarray(np.rint(scaled * 255.0), dtype=np.uint8)
+        else:
+            src_f32 = np.asarray(image_data, dtype=np.float32)
+            finite = np.isfinite(src_f32)
+            scaled = np.where(
+                finite, np.clip((src_f32 - enc_lo) / span, 0.0, 1.0), 0.0
+            )
+            vol_u8 = np.ascontiguousarray(np.rint(scaled * 255.0), dtype=np.uint8)
+
+        wl_u8 = [float(w_val / span * 255.0), float((l_val - enc_lo) / span * 255.0)]
+        auto_w = max(auto_hi - auto_lo, 1e-6)
+        auto_l = 0.5 * (auto_hi + auto_lo)
+        auto_wl_u8 = [
+            float(auto_w / span * 255.0),
+            float((auto_l - enc_lo) / span * 255.0),
+        ]
+        enc_range = [float(enc_lo), float(enc_hi)]
+        intensity_range = [float(full_lo), float(full_hi)]
+        channels_count = 1
+
+    current = getattr(panel, "current_slice_indices", None) or {}
+    src_idx = []
+    for i, axis in enumerate(("x", "y", "z")):
+        raw_val = current.get(axis)
+        idx_val = src_shape[i] // 2 if raw_val is None else int(raw_val)
+        src_idx.append(int(np.clip(idx_val, 0, src_shape[i] - 1)))
+
+    is_oblique = not coordinates.is_axis_aligned_affine(affine_f64)
+    reslice_active = bool(
+        slice_mgr is not None
+        and callable(getattr(slice_mgr, "is_reslice_active", None))
+        and slice_mgr.is_reslice_active()
+    )
+    slice_mode = "world_ras" if (is_oblique and reslice_active) else "native_voxel"
+
+    if (
+        reslice_active
+        and getattr(slice_mgr, "current_ras_point", None) is not None
+    ):
+        ras_point = np.asarray(slice_mgr.current_ras_point, dtype=np.float64)
+    else:
+        ras_point = coordinates.voxel_to_world(src_idx, affine_f64)
+
+    export_vox_float = coordinates.world_to_voxel(ras_point.tolist(), inv_export_affine)
+    export_vox = [
+        int(np.clip(int(round(float(export_vox_float[i]))), 0, target_shape[i] - 1))
+        for i in range(3)
+    ]
+
+    ras_min, ras_max = coordinates.volume_ras_bounds(
+        target_shape, export_affine, half_voxel=True
+    )
+    ras_steps = coordinates.world_ras_step_sizes(export_affine)
+
+    if slice_mgr is not None and hasattr(slice_mgr, "linear"):
+        linear = bool(slice_mgr.linear)
+    else:
+        linear = bool(slice_mode == "world_ras")
+
+    raw_planes = getattr(slice_mgr, "show_planes", None) or {}
+    show_planes = {
+        name: bool(raw_planes.get(name, True))
+        for name in ("axial", "coronal", "sagittal")
+    }
+    show_crosshairs = bool(getattr(slice_mgr, "show_crosshairs", True))
+    raw_opacity = getattr(main_window, "image_opacity", 1.0)
+    opacity = (
+        float(np.clip(raw_opacity, 0.0, 1.0))
+        if isinstance(raw_opacity, (int, float))
+        and not isinstance(raw_opacity, bool)
+        and np.isfinite(raw_opacity)
+        else 1.0
+    )
+
+    compressed = gzip.compress(vol_u8.tobytes(), compresslevel=6)
+    encoded = base64.b64encode(compressed).decode("ascii")
+
+    ref_grid = getattr(main_window, "anatomical_reference_grid", None)
+    spatial_unit = "mm"
+    if ref_grid is not None and getattr(ref_grid, "xyzt_units", None):
+        unit = ref_grid.xyzt_units[0]
+        if unit and unit != "unknown":
+            spatial_unit = str(unit)
+    voxel_sizes = [float(v) for v in nib.affines.voxel_sizes(affine_f64)]
+    axcodes = "".join(nib.aff2axcodes(affine_f64))
+    obliquity_deg = 0.0
+    if is_oblique:
+        linear_3x3 = affine_f64[:3, :3]
+        col_norms = np.linalg.norm(linear_3x3, axis=0)
+        if np.all(np.isfinite(col_norms)) and np.all(col_norms > 0.0):
+            cosines = np.clip(np.abs(linear_3x3 / col_norms).max(axis=0), 0.0, 1.0)
+            obliquity_deg = float(np.degrees(np.arccos(cosines)).max())
+    src_ras_lo, src_ras_hi = coordinates.volume_ras_bounds(
+        src_shape, affine_f64, half_voxel=False
+    )
+    anat_info: dict[str, Any] = {
+        "voxel_size": voxel_sizes,
+        "spatial_unit": spatial_unit,
+        "dtype": str(image_data.dtype),
+        "axcodes": axcodes,
+        "obliquity_deg": obliquity_deg,
+        "source_ras_bounds": [src_ras_lo.tolist(), src_ras_hi.tolist()],
+        "intensity_range": intensity_range,
+    }
+    mmap_image = getattr(main_window, "anatomical_mmap_image", None)
+    if mmap_image is not None and len(getattr(mmap_image, "source_shape", ())) == 4:
+        vol_count = int(mmap_image.source_shape[3])
+        anat_info["volume_desc"] = (
+            f"{vol_count} (RGB)"
+            if getattr(mmap_image, "rgb", False)
+            else f"{vol_count} (active: {int(getattr(mmap_image, 'volume_index', 0)) + 1})"
+        )
+
+    return {
+        "shape": list(target_shape),
+        "source_shape": list(src_shape),
+        "channels": channels_count,
+        "affine": export_affine.tolist(),
+        "inv_affine": inv_export_affine.tolist(),
+        "is_oblique": is_oblique,
+        "slice_mode": slice_mode,
+        "linear": linear,
+        "voxel_index": export_vox,
+        "ras_point": ras_point.tolist(),
+        "ras_bounds": [ras_min.tolist(), ras_max.tolist()],
+        "ras_steps": ras_steps.tolist(),
+        "window_level": wl_u8,
+        "auto_wl_u8": auto_wl_u8,
+        "enc_range": enc_range,
+        "show_planes": show_planes,
+        "show_crosshairs": show_crosshairs,
+        "opacity": opacity,
+        "max_reslice_size": max_reslice,
+        "info": anat_info,
+        "data_gzip_b64": encoded,
+    }
 
 
 def _slice_plane_corners(
@@ -223,6 +798,7 @@ def _slice_to_data_url(
     slice_data: np.ndarray,
     image_quality: int,
     max_size: int,
+    window_range: Optional[tuple[float, float]] = None,
 ) -> str:
     from PIL import Image
 
@@ -235,7 +811,10 @@ def _slice_to_data_url(
         pixels = np.rint(np.clip(array, 0, 255)).astype(np.uint8)
     else:
         finite = np.isfinite(array)
-        if finite.any():
+        if window_range is not None and window_range[1] > window_range[0]:
+            lower, upper = float(window_range[0]), float(window_range[1])
+            scaled = np.clip((array - lower) / (upper - lower), 0.0, 1.0)
+        elif finite.any():
             values = array[finite]
             lower, upper = np.percentile(values, (1.0, 99.0))
             if upper <= lower:
@@ -258,6 +837,71 @@ def _slice_to_data_url(
     )
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{encoded}"
+
+
+def _reslice_world_ras_plane(
+    image_data: np.ndarray,
+    inv_affine: np.ndarray,
+    ras_min: np.ndarray,
+    ras_max: np.ndarray,
+    steps: np.ndarray,
+    ras_point: np.ndarray,
+    axis: int,
+    u_axis: int,
+    v_axis: int,
+    max_size: int,
+    order: int,
+) -> tuple[np.ndarray, list[list[float]]]:
+    """Resample one orthogonal world-RAS plane and return (image, quad_corners)."""
+    from scipy.ndimage import map_coordinates
+
+    span_u = max(float(ras_max[u_axis] - ras_min[u_axis]), 1e-6)
+    span_v = max(float(ras_max[v_axis] - ras_min[v_axis]), 1e-6)
+    nu = max(1, min(max_size, int(np.ceil(span_u / float(steps[u_axis])))))
+    nv = max(1, min(max_size, int(np.ceil(span_v / float(steps[v_axis])))))
+    us = float(ras_min[u_axis]) + (np.arange(nu, dtype=np.float64) + 0.5) * (span_u / nu)
+    vs = float(ras_min[v_axis]) + (np.arange(nv, dtype=np.float64) + 0.5) * (span_v / nv)
+    vv, uu = np.meshgrid(vs, us, indexing="ij")
+
+    world = np.empty((nv * nu, 3), dtype=np.float64)
+    world[:, u_axis] = uu.ravel()
+    world[:, v_axis] = vv.ravel()
+    world[:, axis] = float(ras_point[axis])
+    vox = (world @ inv_affine[:3, :3].T + inv_affine[:3, 3]).T
+
+    if image_data.ndim == 4:
+        channels = [
+            map_coordinates(
+                np.asarray(image_data[..., ch], dtype=np.float32)
+                if order
+                else image_data[..., ch],
+                vox,
+                order=order,
+                mode="constant",
+                cval=0.0,
+            ).reshape(nv, nu)
+            for ch in range(image_data.shape[-1])
+        ]
+        plane = np.stack(channels, axis=-1)
+    else:
+        src = np.asarray(image_data, dtype=np.float32) if order else image_data
+        plane = map_coordinates(
+            src, vox, order=order, mode="constant", cval=0.0
+        ).reshape(nv, nu)
+
+    corners = []
+    for u_val, v_val in (
+        (ras_min[u_axis], ras_min[v_axis]),
+        (ras_max[u_axis], ras_min[v_axis]),
+        (ras_max[u_axis], ras_max[v_axis]),
+        (ras_min[u_axis], ras_max[v_axis]),
+    ):
+        pt = [0.0, 0.0, 0.0]
+        pt[u_axis] = float(u_val)
+        pt[v_axis] = float(v_val)
+        pt[axis] = float(ras_point[axis])
+        corners.append(pt)
+    return plane, corners
 
 
 def _capture_slice_images(
@@ -285,6 +929,66 @@ def _capture_slice_images(
     indices["coronal"] = int(np.clip(indices["coronal"], 0, shape[1] - 1))
     indices["axial"] = int(np.clip(indices["axial"], 0, shape[2] - 1))
 
+    slice_mgr = getattr(getattr(main_window, "vtk_panel", None), "slice_manager", None)
+    window_range: Optional[tuple[float, float]] = None
+    active_wl = getattr(slice_mgr, "window_level", None)
+    if (
+        active_wl is not None
+        and len(active_wl) == 2
+        and np.isfinite(active_wl[0])
+        and np.isfinite(active_wl[1])
+        and float(active_wl[0]) > 0.0
+    ):
+        w_val, l_val = float(active_wl[0]), float(active_wl[1])
+        window_range = (l_val - 0.5 * w_val, l_val + 0.5 * w_val)
+    if (
+        slice_mgr is not None
+        and callable(getattr(slice_mgr, "is_reslice_active", None))
+        and slice_mgr.is_reslice_active()
+        and getattr(slice_mgr, "current_ras_point", None) is not None
+    ):
+        from . import coordinates
+
+        affine_f64 = np.asarray(affine, dtype=np.float64)
+        inv_affine = np.linalg.inv(affine_f64)
+        ras_min, ras_max = coordinates.volume_ras_bounds(
+            shape, affine_f64, half_voxel=True
+        )
+        steps = coordinates.world_ras_step_sizes(affine_f64)
+        ras_point = np.asarray(slice_mgr.current_ras_point, dtype=np.float64)
+        order = 1 if getattr(slice_mgr, "linear", False) else 0
+        max_size = options.get("max_slice_size", 512)
+        quality = options.get("image_quality", 85)
+        slices: dict[str, str] = {}
+        positions: dict[str, Any] = {}
+        for name, axis, u_axis, v_axis in (
+            ("axial", 2, 0, 1),
+            ("coronal", 1, 0, 2),
+            ("sagittal", 0, 1, 2),
+        ):
+            plane, corners = _reslice_world_ras_plane(
+                image_data,
+                inv_affine,
+                ras_min,
+                ras_max,
+                steps,
+                ras_point,
+                axis,
+                u_axis,
+                v_axis,
+                max_size,
+                order,
+            )
+            slices[name] = _slice_to_data_url(
+                plane, quality, max_size, window_range=window_range
+            )
+            positions[name] = {
+                "corners": corners,
+                "index": indices[name],
+                "ras_coord": float(ras_point[axis]),
+            }
+        return slices, positions
+
     planes = {
         "axial": np.asarray(image_data[:, :, indices["axial"]]).swapaxes(0, 1),
         "coronal": np.asarray(image_data[:, indices["coronal"], :]).swapaxes(0, 1),
@@ -296,6 +1000,7 @@ def _capture_slice_images(
             plane,
             options.get("image_quality", 85),
             options.get("max_slice_size", 512),
+            window_range=window_range,
         )
         for name, plane in planes.items()
     }
@@ -578,60 +1283,17 @@ def _json_for_script(value: Any) -> str:
 def _generate_html(data: dict[str, Any], options: dict[str, Any]) -> str:
     """Return a dependency-free WebGL document containing the scene payload."""
     del options
-    template = _HTML_TEMPLATE
-    if data["metadata"].get("surface_meshes_excluded"):
-        template = template.replace(
-            "</aside>", f'<p class="note">{MESH_EXCLUSION_NOTE}</p></aside>'
-        )
-    if data["metadata"].get("polyline_annotations_excluded"):
-        template = template.replace(
-            "</aside>", f'<p class="note">{POLYLINE_EXCLUSION_NOTE}</p></aside>'
-        )
+    metadata = data.get("metadata") or {}
+    theme = "light" if metadata.get("theme") == "light" else "dark"
+    notes: list[str] = []
+    if metadata.get("surface_meshes_excluded"):
+        notes.append(f'<p class="note">{MESH_EXCLUSION_NOTE}</p>')
+    if metadata.get("polyline_annotations_excluded"):
+        notes.append(f'<p class="note">{POLYLINE_EXCLUSION_NOTE}</p>')
+    template = _HTML_TEMPLATE.replace("__THEME__", theme).replace(
+        "<!--EXCLUSION_NOTES-->", "".join(notes)
+    )
     return template.replace("__SCENE_DATA__", _json_for_script(data))
 
 
-_HTML_TEMPLATE = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TractEdit offline visual export</title>
-<style>
-*{box-sizing:border-box}html,body{height:100%;margin:0;background:#1a1a2e;color:#eee;font:14px system-ui,sans-serif}#layout{height:100%;display:flex}#viewer{min-width:0;flex:1;position:relative}canvas{display:block;width:100%;height:100%}#side{width:290px;padding:18px;background:#16213e;overflow:auto}h1{font-size:18px;color:#e94560;margin:0 0 18px}.section{border-bottom:1px solid #315078;padding:0 0 14px;margin:0 0 14px}label{display:block;margin:8px 0}.note{color:#b5bfd0;font-size:12px;line-height:1.45}input{margin-right:8px}#error{position:absolute;inset:20px auto auto 20px;color:#ff8b8b}</style>
-</head>
-<body><div id="layout"><div id="viewer"><canvas id="canvas"></canvas><div id="error"></div></div><aside id="side">
-<h1>TractEdit</h1><div class="section"><label><input id="streamlines" type="checkbox" checked>Streamlines</label><label><input id="rois" type="checkbox" checked>ROIs</label><label><input id="slices" type="checkbox" checked>Anatomical slices</label></div>
-<div class="section"><label>Streamline opacity <input id="opacity" type="range" min="0" max="100" value="80"></label></div>
-<div class="section note">Left drag: rotate<br>Right drag: pan<br>Wheel: zoom</div>
-<div class="note"><strong>Offline visual export.</strong> No external JavaScript libraries or network access are required. This is not a quantitative scientific export: streamlines and textures may be downsampled; occupied ROI voxels are grouped into bounded cells and surfaces may be decimated. Coarse ROI cell boundaries can extend beyond source voxels. Source coordinates and affine-transformed plane geometry are retained.</div>
-</aside></div>
-<script>
-'use strict';
-const sceneData=__SCENE_DATA__;
-const canvas=document.getElementById('canvas');
-const gl=canvas.getContext('webgl',{alpha:false,antialias:true});
-if(!gl){document.getElementById('error').textContent='WebGL is unavailable in this browser.';throw new Error('WebGL unavailable');}
-const vertexSource='attribute vec3 p;attribute vec2 uv;uniform mat4 vp;varying vec2 t;void main(){t=uv;gl_Position=vp*vec4(p,1.0);}';
-const fragmentSource='precision mediump float;varying vec2 t;uniform vec4 color;uniform sampler2D image;uniform bool textured;void main(){gl_FragColor=textured?texture2D(image,t)*color:color;}';
-function shader(type,source){const value=gl.createShader(type);gl.shaderSource(value,source);gl.compileShader(value);if(!gl.getShaderParameter(value,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(value));return value;}
-const program=gl.createProgram();gl.attachShader(program,shader(gl.VERTEX_SHADER,vertexSource));gl.attachShader(program,shader(gl.FRAGMENT_SHADER,fragmentSource));gl.linkProgram(program);gl.useProgram(program);
-const loc={p:gl.getAttribLocation(program,'p'),uv:gl.getAttribLocation(program,'uv'),vp:gl.getUniformLocation(program,'vp'),color:gl.getUniformLocation(program,'color'),image:gl.getUniformLocation(program,'image'),textured:gl.getUniformLocation(program,'textured')};
-function buffer(values,size){const result=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,result);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(values),gl.STATIC_DRAW);return {value:result,size:size,count:values.length/size};}
-function normalize(v){const n=Math.hypot(...v)||1;return v.map(x=>x/n);}
-function cross(a,b){return [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];}
-function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
-function multiply(a,b){const out=new Array(16).fill(0);for(let c=0;c<4;c++)for(let r=0;r<4;r++)for(let k=0;k<4;k++)out[c*4+r]+=a[k*4+r]*b[c*4+k];return out;}
-function perspective(fovy,aspect,near,far){const f=1/Math.tan(fovy/2),nf=1/(near-far);return [f/aspect,0,0,0,0,f,0,0,0,0,(far+near)*nf,-1,0,0,2*far*near*nf,0];}
-function lookAt(eye,target,up){const z=normalize(eye.map((v,i)=>v-target[i])),x=normalize(cross(up,z)),y=cross(z,x);return [x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,eye),-dot(y,eye),-dot(z,eye),1];}
-const objects=[];const bounds=[Infinity,Infinity,Infinity,-Infinity,-Infinity,-Infinity];
-function include(point){for(let i=0;i<3;i++){bounds[i]=Math.min(bounds[i],point[i]);bounds[i+3]=Math.max(bounds[i+3],point[i]);}}
-function add(vertices,mode,color,group,texcoords=null,texture=null){vertices.forEach(include);objects.push({positions:buffer(vertices.flat(),3),uv:buffer((texcoords||vertices.map(()=>[0,0])).flat(),2),mode:mode,color:color.map(x=>x/255),group:group,texture:texture});}
-sceneData.streamlines.forEach((line,index)=>{const segments=[];for(let i=1;i<line.length;i++)segments.push(line[i-1],line[i]);add(segments,gl.LINES,[...(sceneData.streamline_colors[index]||[200,200,200]),204],'streamlines');});
-function sphere(center,radius){const points=[],triangles=[],rows=12,cols=20;for(let r=0;r<=rows;r++){const phi=Math.PI*r/rows;for(let c=0;c<=cols;c++){const theta=2*Math.PI*c/cols;points.push([center[0]+radius*Math.sin(phi)*Math.cos(theta),center[1]+radius*Math.sin(phi)*Math.sin(theta),center[2]+radius*Math.cos(phi)]);}}for(let r=0;r<rows;r++)for(let c=0;c<cols;c++){const a=r*(cols+1)+c,b=a+cols+1;triangles.push(points[a],points[b],points[a+1],points[a+1],points[b],points[b+1]);}return triangles;}
-sceneData.rois.forEach(roi=>{let vertices=[];if(roi.type==='sphere')vertices=sphere(roi.center,roi.radius);else if(roi.type==='polygon')vertices=[roi.corners[0],roi.corners[1],roi.corners[2],roi.corners[0],roi.corners[2],roi.corners[3]];else roi.triangles.forEach(t=>vertices.push(roi.points[t[0]],roi.points[t[1]],roi.points[t[2]]));add(vertices,gl.TRIANGLES,[...roi.color,128],'rois');});
-Object.entries(sceneData.slices).forEach(([name,source])=>{const info=sceneData.slice_positions[name];if(!info)return;const c=info.corners,vertices=[c[0],c[1],c[2],c[0],c[2],c[3]],uv=[[0,0],[1,0],[1,1],[0,0],[1,1],[0,1]],texture=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,texture);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([80,80,80,255]));const image=new Image();image.onload=()=>{gl.bindTexture(gl.TEXTURE_2D,texture);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);draw();};image.src=source;add(vertices,gl.TRIANGLES,[255,255,255,190],'slices',uv,texture);});
-if(!Number.isFinite(bounds[0]))bounds.splice(0,6,-1,-1,-1,1,1,1);let target=[(bounds[0]+bounds[3])/2,(bounds[1]+bounds[4])/2,(bounds[2]+bounds[5])/2],distance=Math.max(bounds[3]-bounds[0],bounds[4]-bounds[1],bounds[5]-bounds[2],1)*1.8,yaw=-Math.PI/2,pitch=.3;
-gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.clearColor(.102,.102,.18,1);
-function draw(){const ratio=Math.min(devicePixelRatio||1,2),width=Math.max(1,Math.floor(canvas.clientWidth*ratio)),height=Math.max(1,Math.floor(canvas.clientHeight*ratio));if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height;}gl.viewport(0,0,width,height);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);const cp=Math.cos(pitch),eye=[target[0]+distance*cp*Math.cos(yaw),target[1]+distance*cp*Math.sin(yaw),target[2]+distance*Math.sin(pitch)],vp=multiply(perspective(Math.PI/3,width/height,.01,Math.max(10000,distance*20)),lookAt(eye,target,[0,0,1]));gl.uniformMatrix4fv(loc.vp,false,new Float32Array(vp));for(const item of objects){if(!document.getElementById(item.group).checked)continue;gl.bindBuffer(gl.ARRAY_BUFFER,item.positions.value);gl.enableVertexAttribArray(loc.p);gl.vertexAttribPointer(loc.p,3,gl.FLOAT,false,0,0);gl.bindBuffer(gl.ARRAY_BUFFER,item.uv.value);gl.enableVertexAttribArray(loc.uv);gl.vertexAttribPointer(loc.uv,2,gl.FLOAT,false,0,0);const alpha=item.group==='streamlines'?Number(document.getElementById('opacity').value)/100:item.color[3];gl.uniform4f(loc.color,item.color[0],item.color[1],item.color[2],alpha);gl.uniform1i(loc.textured,item.texture?1:0);if(item.texture){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,item.texture);gl.uniform1i(loc.image,0);}gl.drawArrays(item.mode,0,item.positions.count);}}
-let drag=null;canvas.addEventListener('contextmenu',event=>event.preventDefault());canvas.addEventListener('pointerdown',event=>{drag={x:event.clientX,y:event.clientY,button:event.button};canvas.setPointerCapture(event.pointerId);});canvas.addEventListener('pointerup',()=>drag=null);canvas.addEventListener('pointermove',event=>{if(!drag)return;const dx=event.clientX-drag.x,dy=event.clientY-drag.y;drag.x=event.clientX;drag.y=event.clientY;if(drag.button===0){yaw-=dx*.008;pitch=Math.max(-1.5,Math.min(1.5,pitch+dy*.008));}else{const scale=distance*.0015,right=[-Math.sin(yaw),Math.cos(yaw),0],up=normalize(cross(right,[Math.cos(pitch)*Math.cos(yaw),Math.cos(pitch)*Math.sin(yaw),Math.sin(pitch)]));for(let i=0;i<3;i++)target[i]+=(-dx*right[i]+dy*up[i])*scale;}draw();});canvas.addEventListener('wheel',event=>{event.preventDefault();distance*=Math.exp(event.deltaY*.001);distance=Math.max(distance,.01);draw();},{passive:false});['streamlines','rois','slices','opacity'].forEach(id=>document.getElementById(id).addEventListener('input',draw));window.addEventListener('resize',draw);draw();
-</script></body></html>"""
+_HTML_TEMPLATE = HTML_TEMPLATE

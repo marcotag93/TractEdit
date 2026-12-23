@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Any, NotRequired, TypedDict
 
 import numpy as np
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QItemSelectionModel, Qt
 from PyQt6.QtWidgets import QSplitter
 
 from ...mesh.presentation import MESH_TREE_COMPONENTS
@@ -54,6 +54,7 @@ class SessionViews(TypedDict):
     opacity_control: tuple[bool, int]
     mesh_tree: NotRequired[dict[str, Any]]
     standalone_polyline_tree: NotRequired[dict[str, Any]]
+    viewport: NotRequired[dict[str, Any]]
 
 
 def _presentation(actor):
@@ -219,12 +220,30 @@ def capture_views(mw) -> SessionViews:
     }
     if getattr(mw, "standalone_polylines", None):
         result["standalone_polyline_tree"] = standalone_tree
+    display = panel.slice_manager
+    window_level = display.window_level
+    if "Auto" in display.intensity_ranges:
+        low, high = display.intensity_ranges["Auto"]
+        if window_level == (high - low, (high + low) / 2):
+            window_level = None
+    result["viewport"] = {
+        "layout": panel.viewport_layout, "window_level": window_level,
+        "linear": display.linear, "planes": dict(display.show_planes),
+        "crosshairs": display.show_crosshairs,
+        "world_ras_slices": bool(display.world_ras_slices),
+    }
+    if display.is_reslice_active() and display.current_ras_point is not None:
+        result["viewport"]["ras_point"] = tuple(
+            float(coord) for coord in display.current_ras_point
+        )
+    if panel.mesh_scene_manager.slice_contours:
+        result["slice_contour_meshes"] = sorted(panel.mesh_scene_manager.slice_contours)
     return result
 
 
 def validate_views(views):
     if not isinstance(views, dict) or set(views) - {
-        "mesh_tree", "standalone_polyline_tree",
+        "mesh_tree", "standalone_polyline_tree", "viewport", "slice_contour_meshes",
     } != {
         "cameras",
         "slices",
@@ -244,6 +263,42 @@ def validate_views(views):
         "opacity_control",
     }:
         raise SessionError("Invalid view fields")
+    if "viewport" in views:
+        from ...ui.viewport_menu import LAYOUTS
+
+        view = views["viewport"]
+        if (not isinstance(view, dict)
+                or set(view) - {"world_ras_slices", "ras_point"}
+                != {"layout", "window_level", "linear", "planes", "crosshairs"}
+                or view["layout"] not in LAYOUTS
+                or type(view["linear"]) is not bool or type(view["crosshairs"]) is not bool
+                or not isinstance(view["planes"], dict)
+                or set(view["planes"]) != {"axial", "coronal", "sagittal"}
+                or any(type(value) is not bool for value in view["planes"].values())):
+            raise SessionError("Invalid viewport presentation")
+        if (
+            "world_ras_slices" in view
+            and type(view["world_ras_slices"]) is not bool
+        ):
+            raise SessionError("Invalid anatomical slice alignment")
+        if "ras_point" in view:
+            point = view["ras_point"]
+            if (
+                not isinstance(point, (tuple, list))
+                or len(point) != 3
+                or any(
+                    type(v) not in (int, float) or not np.isfinite(v)
+                    for v in point
+                )
+            ):
+                raise SessionError("Invalid anatomical RAS position")
+        wl = view["window_level"]
+        if wl is not None and (
+            not isinstance(wl, (tuple, list)) or len(wl) != 2
+            or any(type(v) not in (int, float) or not np.isfinite(v) for v in wl)
+            or wl[0] <= 0
+        ):
+            raise SessionError("Invalid anatomical window/level")
     if set(views["cameras"]) != set(SCENES):
         raise SessionError("Four cameras are required")
     lengths = {
@@ -431,7 +486,7 @@ def restore_mesh_tree(mw, views):
             if flags is not None:
                 items.append((item, flags))
             if current:
-                mw.data_tree_widget.setCurrentItem(item)
+                mw.data_tree_widget.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
         for item, (_, selected) in items:
             item.setSelected(selected)
         for item, (expanded, _) in items:

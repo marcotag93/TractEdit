@@ -17,7 +17,9 @@ from PyQt6.QtWidgets import (
 )
 
 from ..surface_mapping.export import output_paths, validate_destinations
-from ..visualization.surface_mapping_export import FigureOptions
+from ..visualization.surface_mapping_export import (
+    FIGURE_MAX_DIMENSION, FigureOptions, validate_figure_size,
+)
 
 
 class SurfaceMappingExportDialog(QDialog):
@@ -39,16 +41,13 @@ class SurfaceMappingExportDialog(QDialog):
         form.addRow("Figure content", self.scene_combo)
         self.width, self.height = QSpinBox(), QSpinBox()
         for control in (self.width, self.height):
-            control.setRange(1, 65536)
+            control.setRange(1, FIGURE_MAX_DIMENSION)
             control.setValue(2048)
         form.addRow("Width (pixels)", self.width)
         form.addRow("Height (pixels)", self.height)
-        self.alpha = QCheckBox("Transparent background (RGBA)")
-        self.alpha.setEnabled(False)
-        self.alpha.setToolTip(
-            "RGBA capture is not verified on this backend. Figures use an opaque black background."
-        )
-        form.addRow(self.alpha)
+        self.figure_note = QLabel()
+        self.figure_note.setWordWrap(True)
+        form.addRow(self.figure_note)
         layout.addLayout(form)
         bundle = manager.bundle
         self._token = manager._token
@@ -89,12 +88,30 @@ class SurfaceMappingExportDialog(QDialog):
         layout.addWidget(buttons)
         self.scientific.toggled.connect(self.refresh)
         self.figure.toggled.connect(self.refresh)
+        self.width.valueChanged.connect(self.refresh)
+        self.height.valueChanged.connect(self.refresh)
         manager.changed.connect(self.refresh)
         self.refresh()
 
     def refresh(self):
+        valid = True
+        if self.figure.isChecked():
+            try:
+                estimate = validate_figure_size(
+                    FigureOptions(self.width.value(), self.height.value()),
+                    FIGURE_MAX_DIMENSION,
+                )
+            except ValueError as error:
+                self.figure_note.setText(str(error))
+                valid = False
+            else:
+                self.figure_note.setText(
+                    f"Opaque background · Estimated memory: {estimate / 1024**2:.1f} MiB"
+                )
+        self.figure_note.setVisible(self.figure.isChecked())
         self.save_button.setEnabled(
-            self.manager._token == self._token
+            valid
+            and self.manager._token == self._token
             and self.manager.result_actions_enabled
             and (self.scientific.isChecked() or self.figure.isChecked())
         )

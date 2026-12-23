@@ -18,10 +18,12 @@ from typing import TYPE_CHECKING, Any, Dict, Set
 
 import numpy as np
 import vtk
-from fury import actor, colormap
+from fury import actor
 from vtk.util import numpy_support
 
 from ..render_batch import request_render
+from ..render_sampling import sample_render_ids
+from ..streamline_maps import endpoint_colors, local_tangent_colors
 from ..utils import ColorMode, MAX_HIGHLIGHT_STREAMLINES
 from ..tractogram_arrays import DataArray, active_array, configure_component_lut
 
@@ -36,10 +38,46 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 
-def _configure_color_mapper(mapper):
+def _gather_points(tractogram, subset_indices, subset_lengths):
+    subset_lengths = np.asarray(subset_lengths, dtype=np.int64)
+    offsets = np.empty(len(subset_lengths) + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(subset_lengths, out=offsets[1:])
+    starts = np.asarray(tractogram._offsets[subset_indices], dtype=np.int64)
+    points = np.empty((offsets[-1], 3), dtype=np.float32)
+    chunk_size = 262_144
+    for first in range(0, len(points), chunk_size):
+        stop = min(first + chunk_size, len(points))
+        line = offsets.searchsorted(first, side="right") - 1
+        end = offsets.searchsorted(stop)
+        # Within each streamline the source index advances by one.
+        steps = np.ones(stop - first, dtype=np.int64)
+        steps[0] = starts[line] + first - offsets[line]
+        boundaries = offsets[line + 1:end] - first
+        steps[boundaries] = (
+            starts[line + 1:end] - starts[line:end - 1] - subset_lengths[line:end - 1] + 1
+        )
+        np.cumsum(steps, out=steps)
+        points[first:stop] = tractogram._data[steps]
+    return points, offsets
+
+
+def _scalar_range(vmin, vmax):
+    return (vmin - 0.5, vmax + 0.5) if vmin == vmax else (vmin, vmax)
+
+
+def _configure_color_mapper(mapper, lut=None):
     mapper.ScalarVisibilityOn()
     mapper.SetScalarModeToUsePointFieldData()
-    mapper.SelectColorArray("colors")
+    if lut is None:
+        mapper.SelectColorArray("colors")
+    else:
+        mapper.SelectColorArray("values")
+        mapper.SetColorModeToMapScalars()
+        mapper.SetLookupTable(lut)
+        mapper.SetScalarRange(lut.GetTableRange())
+        mapper.UseLookupTableScalarRangeOn()
+        mapper.InterpolateScalarsBeforeMappingOn()
     mapper.Update()
 
 
@@ -59,6 +97,54 @@ class StreamlinesManager:
             vtk_panel: Reference to the parent VTKPanel instance.
         """
         self.panel = vtk_panel
+        self.width_scale = 1.0
+        self.slab_axis = None
+        self.slab_half_width = 2.0
+        self.slab_planes = ()
+
+    def update_slab(self):
+        panel = self.panel
+        slices = panel.slice_manager
+        if self.slab_axis is None or panel.axial_slice_actor is None:
+            planes = ()
+        else:
+            axis = self.slab_axis
+            origin = slices.current_ras_point
+            normal = np.eye(3)[axis]
+            if not slices.is_reslice_active():
+                affine = panel.main_window.anatomical_image_affine
+                indices = [panel.current_slice_indices[key] for key in "xyz"]
+                if affine is None or any(v is None for v in indices):
+                    origin = None
+                else:
+                    origin = affine[:3, :3] @ indices + affine[:3, 3]
+                    normal = np.linalg.inv(affine[:3, :3])[axis]
+                    normal /= np.linalg.norm(normal)
+            if origin is None:
+                planes = ()
+            else:
+                planes = self.slab_planes or (vtk.vtkPlane(), vtk.vtkPlane())
+                for plane, sign in zip(planes, (1, -1)):
+                    plane.SetNormal(*(sign * normal))
+                    plane.SetOrigin(*(origin - sign * self.slab_half_width * normal))
+        if planes is not self.slab_planes:
+            for name in ("streamlines_actor", "highlight_actor", "roi_highlight_actor",
+                         "invert_contour_actor"):
+                actor_obj = getattr(panel, name, None)
+                mapper = actor_obj.GetMapper() if actor_obj is not None else None
+                if mapper is not None:
+                    for plane in self.slab_planes:
+                        mapper.RemoveClippingPlane(plane)
+                    for plane in planes:
+                        mapper.AddClippingPlane(plane)
+            self.slab_planes = planes
+
+    def _clip_actor(self, actor_obj):
+        mapper = actor_obj.GetMapper() if actor_obj is not None else None
+        if mapper is None:
+            return
+        for plane in self.slab_planes:
+            mapper.AddClippingPlane(plane)
 
     def update_highlight(self) -> None:
         """Updates the actor for highlighted/selected streamlines."""
@@ -230,6 +316,7 @@ class StreamlinesManager:
                         opacity=1.0,
                     )
 
+                self._clip_actor(self.panel.highlight_actor)
                 self.panel.scene.add(self.panel.highlight_actor)
 
                 if (
@@ -308,6 +395,9 @@ class StreamlinesManager:
         tractogram = self.panel.main_window.tractogram_data
         tractogram_len = len(tractogram)
 
+        if len(indices) > MAX_HIGHLIGHT_STREAMLINES:
+            return
+
         valid_indices_arr = np.array(
             [idx for idx in indices if 0 <= idx < tractogram_len], dtype=np.int64
         )
@@ -315,44 +405,38 @@ class StreamlinesManager:
         if len(valid_indices_arr) == 0:
             return
 
-        streamlines_list = []
-        has_array_sequence = (
-            hasattr(tractogram, "_data")
-            and hasattr(tractogram, "_offsets")
-            and hasattr(tractogram, "_lengths")
-        )
-
-        if has_array_sequence:
-            src_data = tractogram._data
-            src_offsets = tractogram._offsets
-            src_lengths = tractogram._lengths
-
-            for idx in valid_indices_arr:
-                length = src_lengths[idx]
-                if length > 0:
-                    start = src_offsets[idx]
-                    end = start + length
-                    streamlines_list.append(
-                        src_data[start:end].astype(np.float32, copy=False)
-                    )
-        else:
-            for idx in valid_indices_arr:
-                try:
-                    sl = tractogram[idx]
-                    if sl is not None and len(sl) > 0:
-                        streamlines_list.append(sl.astype(np.float32, copy=False))
-                except (IndexError, ValueError, TypeError):
-                    logger.debug("Failed to extract streamline at index %d.", idx)
-
-        if not streamlines_list:
-            return
-
         try:
-            overlay = actor.line(
-                streamlines_list, colors=color, linewidth=linewidth,
-                opacity=1.0, depth_cue=False,
+            if all(hasattr(tractogram, name) for name in ("_data", "_offsets", "_lengths")):
+                lengths = tractogram._lengths[valid_indices_arr]
+                nonempty = lengths > 0
+                lengths = lengths[nonempty]
+                if not len(lengths):
+                    return
+                points, offsets = _gather_points(
+                    tractogram, valid_indices_arr[nonempty], lengths
+                )
+            else:
+                lines = []
+                for idx in valid_indices_arr:
+                    line = tractogram[idx]
+                    if line is not None and len(line):
+                        lines.append(line)
+                if not lines:
+                    return
+                lengths = np.array([len(line) for line in lines])
+                offsets = np.r_[0, lengths.cumsum()]
+                points = np.concatenate(lines)
+            polydata = self._build_polydata_direct(
+                points, lengths, offsets, color, len(lengths)
             )
+            mapper = vtk.vtkPolyDataMapper()
+            mapper.SetInputData(polydata)
+            _configure_color_mapper(mapper)
+            overlay = vtk.vtkActor()
+            overlay.SetMapper(mapper)
+            overlay.GetProperty().SetLineWidth(linewidth)
             setattr(self.panel, actor_attr, overlay)
+            self._clip_actor(overlay)
             self.panel.scene.add(overlay)
             mapper = overlay.GetMapper()
             if mapper:
@@ -365,6 +449,23 @@ class StreamlinesManager:
             logger.error("Error creating %s: %s", actor_attr, e)
             if inversion:
                 setattr(self.panel, actor_attr, None)
+
+    def update_scalar_range(self, vmin, vmax):
+        actor = self.panel.streamlines_actor
+        if actor is None:
+            return
+        mapper = actor.GetMapper()
+        if mapper is None or mapper.GetArrayName() != "values":
+            return
+        lut = mapper.GetLookupTable()
+        if lut is None:
+            return
+        limits = _scalar_range(vmin, vmax)
+        lut.SetTableRange(*limits)
+        mapper.SetScalarRange(*limits)
+        if self.panel.scalar_bar_actor is not None:
+            self.panel.scalar_bar_actor.Modified()
+        request_render(self.panel, self.panel.render_window)
 
     def update_scalar_bar(self, lut: vtk.vtkLookupTable, title: str) -> None:
         """Creates or updates the scalar bar actor with improved UX, title positioning, and precision."""
@@ -433,7 +534,7 @@ class StreamlinesManager:
         params: Dict[str, Any] = {
             "colors": (0.8, 0.8, 0.8),
             "opacity": current_opacity,
-            "linewidth": 1,
+            "linewidth": self.width_scale,
         }
 
         if not self.panel.main_window or not self.panel.main_window.tractogram_data:
@@ -449,19 +550,19 @@ class StreamlinesManager:
             params["streamlines_list"] = []
             return params
 
-        # Convert to numpy array for efficient slicing (no sorting needed)
-        visible_indices_arr = np.fromiter(visible_indices, dtype=np.int64)
-
         # Apply STRIDE (Skip Logic)
-        stride = self.panel.main_window.render_stride
-        subset_indices = visible_indices_arr[::stride]  # Only pick 1 every N
         mw = self.panel.main_window
+        stride = mw.render_stride
+        skip_percent = getattr(mw, "render_skip_percent", 0)
         override = getattr(mw, "_session_render_override", None)
-        if override is not None:
-            if override[:2] == (mw._visibility_version, stride):
-                subset_indices = override[2]
-            else:
-                mw._session_render_override = None
+        if override is not None and override[:3] == (mw._visibility_version, stride, skip_percent):
+            subset_indices = override[3]
+        else:
+            mw._session_render_override = None
+            visible_indices_arr = np.fromiter(
+                visible_indices, dtype=np.int64, count=len(visible_indices)
+            )
+            subset_indices = sample_render_ids(visible_indices_arr, stride, skip_percent)
 
         if len(subset_indices) == 0:
             params["streamlines_list"] = []
@@ -475,8 +576,6 @@ class StreamlinesManager:
         )
 
         if has_array_sequence:
-            src_data = tractogram._data
-            src_offsets = tractogram._offsets
             src_lengths = tractogram._lengths
 
             # Gather lengths for the subset (vectorized fancy indexing)
@@ -492,34 +591,8 @@ class StreamlinesManager:
                 params["streamlines_list"] = []
                 return params
 
-            # Compute destination offsets via cumsum
-            dst_offsets = np.empty(len(subset_lengths) + 1, dtype=np.int64)
-            dst_offsets[0] = 0
-            np.cumsum(subset_lengths, out=dst_offsets[1:])
-            total_points = int(dst_offsets[-1])
-
-            # Gather source offsets for the strided subset
-            src_starts = src_offsets[subset_indices].astype(np.int64)
-            sub_lengths = subset_lengths.astype(np.int64)
-
-            # Build flat float32 output buffer via vectorised scatter-gather
-            # to stay in float32 without a full-tractogram float64 conversion:
-            #
-            #      seg_ids[j]          : which subset-segment point j belongs to
-            #      local_offsets[j]    : offset of point j within that segment
-            #      src_point_indices[j]: absolute row in src_data for point j
-            seg_ids = np.repeat(
-                np.arange(len(sub_lengths), dtype=np.int64), sub_lengths
-            )
-            local_offsets = (
-                np.arange(total_points, dtype=np.int64) - dst_offsets[seg_ids]
-            )
-            src_point_indices = src_starts[seg_ids] + local_offsets
-
-            # Fancy-index the float32 source directly — no full-tractogram
-            # float64 conversion required.
-            flat_points_f32 = np.ascontiguousarray(
-                src_data[src_point_indices], dtype=np.float32
+            flat_points_f32, dst_offsets = _gather_points(
+                tractogram, subset_indices, subset_lengths
             )
 
             # Store flat buffer + metadata for direct VTK construction
@@ -542,34 +615,18 @@ class StreamlinesManager:
         # Coloring Logic
         current_mode = self.panel.main_window.current_color_mode
 
-        if current_mode == ColorMode.ORIENTATION:
-            if "_flat_points" in params:
-                # FAST PATH: Vectorized orientation color computation.
-                # Replicates FURY's colormap.line_colors() + orient2rgb()
-                flat_pts = params["_flat_points"]
-                sub_lengths = params["_subset_lengths"]
-                offsets = params["_dst_offsets"]
-
-                # Extract first and last point of each streamline
-                first_idx = offsets[:-1].astype(np.intp)
-                last_idx = (offsets[1:] - 1).astype(np.intp)
-                first_pts = flat_pts[first_idx]  # (N, 3)
-                last_pts = flat_pts[last_idx]  # (N, 3)
-
-                # Vectorized DEC orientation: |normalize(last - first)|
-                directions = last_pts - first_pts  # (N, 3)
-                norms = np.linalg.norm(directions, axis=1, keepdims=True)
-                norms = np.maximum(norms, 1e-8)  # guard against zero-length
-                orient_colors = np.abs(directions / norms)  # (N, 3) float in [0, 1]
-
-                # Expand per-streamline colors to per-point
-                colors_per_point = np.repeat(
-                    orient_colors.astype(np.float32), sub_lengths, axis=0
-                )
-                params["colors"] = colors_per_point
+        if current_mode in (ColorMode.ORIENTATION, ColorMode.LOCAL_TANGENT):
+            if "_flat_points" not in params:
+                lengths = np.asarray([len(line) for line in visible_streamlines_list])
+                params["_flat_points"] = np.concatenate(visible_streamlines_list)
+                params["_subset_lengths"] = lengths
+                params["_dst_offsets"] = np.r_[0, lengths.cumsum()]
+                params["_num_streamlines"] = len(lengths)
+            points, offsets = params["_flat_points"], params["_dst_offsets"]
+            if current_mode == ColorMode.ORIENTATION:
+                params["colors"] = endpoint_colors(points, offsets, params["_subset_lengths"])
             else:
-                # SLOW PATH: FURY's list-based orientation coloring
-                params["colors"] = colormap.line_colors(visible_streamlines_list)
+                params["colors"] = local_tangent_colors(points, offsets)
             params["opacity"] = current_opacity
 
         elif current_mode == ColorMode.SCALAR:
@@ -626,6 +683,9 @@ class StreamlinesManager:
 
                         # Repeat value N times for each streamline
                         flat_scalars = np.repeat(subset_values, lengths)
+                        finite = np.isfinite(flat_scalars)
+                        if not finite.all():
+                            flat_scalars = np.where(finite, flat_scalars, np.nan)
                     else:
                         subset_arrays = [scalar_seq[i] for i in subset_indices]
                         flat_scalars = np.concatenate(subset_arrays)
@@ -641,9 +701,7 @@ class StreamlinesManager:
 
                     # Create LUT
                     lut = vtk.vtkLookupTable()
-                    table_min = vmin - 0.5 if vmin == vmax else vmin
-                    table_max = vmax + 0.5 if vmin == vmax else vmax
-                    lut.SetTableRange(table_min, table_max)
+                    lut.SetTableRange(*_scalar_range(vmin, vmax))
                     if field is not None:
                         configure_component_lut(lut, display["colormap"])
                     else:
@@ -656,16 +714,13 @@ class StreamlinesManager:
                         deep=True,
                     )
 
-                    # Map Scalars (Returns vtkUnsignedCharArray)
-                    vtk_colors = lut.MapScalars(
-                        vtk_scalars, vtk.VTK_COLOR_MODE_DEFAULT, -1
-                    )
-
-                    # Convert back to Numpy and strip Alpha
-                    colors_flat = numpy_support.vtk_to_numpy(vtk_colors)
-                    colors_rgb = colors_flat[:, :3]
-
-                    params["colors"] = colors_rgb
+                    if "_flat_points" not in params:
+                        lengths = np.array([len(sl) for sl in visible_streamlines_list])
+                        params["_flat_points"] = np.concatenate(visible_streamlines_list)
+                        params["_subset_lengths"] = lengths
+                        params["_dst_offsets"] = np.r_[0, lengths.cumsum()]
+                        params["_num_streamlines"] = len(lengths)
+                    params["scalars"] = vtk_scalars
                     params["lut"] = lut
                     params["opacity"] = current_opacity
 
@@ -736,6 +791,11 @@ class StreamlinesManager:
         poly_data.SetPoints(vtk_points)
         poly_data.SetLines(cell_array)
 
+        if isinstance(colors, vtk.vtkDataArray):
+            colors.SetName("values")
+            poly_data.GetPointData().SetScalars(colors)
+            return poly_data
+
         # Colors
         # Handle three input formats:
         #   - tuple (r, g, b) float [0,1] → uniform color for all points
@@ -786,19 +846,21 @@ class StreamlinesManager:
                 mw = self.panel.main_window
                 current_state = (
                     mw._visibility_version,
-                    mw.render_stride,
+                    (mw.render_stride, getattr(mw, "render_skip_percent", 0)),
                     mw.current_color_mode,
                     mw.active_scalar_name,
                     getattr(mw, "render_as_tubes", False),
                     getattr(mw, "bundle_opacity", 1.0),
+                    self.width_scale,
                 )
                 cached_state = (
                     mw._last_visibility_version,
-                    mw._last_render_stride,
+                    mw._last_render_sampling,
                     mw._last_color_mode,
                     mw._last_active_scalar,
                     mw._last_tube_mode,
                     mw._last_bundle_opacity,
+                    getattr(mw, "_last_width_scale", 1.0),
                 )
                 if current_state == cached_state and self.panel.streamlines_actor is not None:
                     logger.debug(
@@ -812,11 +874,12 @@ class StreamlinesManager:
                 # Update cache for next comparison
                 (
                     mw._last_visibility_version,
-                    mw._last_render_stride,
+                    mw._last_render_sampling,
                     mw._last_color_mode,
                     mw._last_active_scalar,
                     mw._last_tube_mode,
                     mw._last_bundle_opacity,
+                    mw._last_width_scale,
                 ) = current_state
 
             # Remove old actor
@@ -860,7 +923,7 @@ class StreamlinesManager:
             has_flat_buffer = "_flat_points" in params
 
             # Visual properties
-            colors = params.get("colors", (0.8, 0.8, 0.8))
+            colors = params.get("scalars", params.get("colors", (0.8, 0.8, 0.8)))
             opacity = params.get("opacity", 0.5)
             line_width = params.get("linewidth", 2)
 
@@ -887,7 +950,7 @@ class StreamlinesManager:
                     # Build mapper (matching FURY's internal pattern)
                     mapper = vtk.vtkPolyDataMapper()
                     mapper.SetInputData(poly_data)
-                    _configure_color_mapper(mapper)
+                    _configure_color_mapper(mapper, params.get("lut"))
 
                     # Build actor
                     self.panel.streamlines_actor = vtk.vtkActor()
@@ -898,7 +961,7 @@ class StreamlinesManager:
                     self.panel.streamlines_actor.GetProperty().SetOpacity(opacity)
 
                 elif use_tubes:
-                    tube_radius = 0.15 if not is_large_dataset else 0.10
+                    tube_radius = (0.15 if not is_large_dataset else 0.10) * self.width_scale
 
                     if has_flat_buffer:
                         # ======================================================
@@ -927,7 +990,7 @@ class StreamlinesManager:
                         mapper.SetInputConnection(
                             tube_filter.GetOutputPort()
                         )
-                        _configure_color_mapper(mapper)
+                        _configure_color_mapper(mapper, params.get("lut"))
 
                         # Build actor
                         self.panel.streamlines_actor = vtk.vtkActor()
@@ -968,6 +1031,9 @@ class StreamlinesManager:
                 self.panel.update_status(f"Error rendering streamlines: {e}")
                 return
 
+            if not use_tubes:
+                self.panel.streamlines_actor.GetProperty().SetRenderLinesAsTubes(True)
+            self._clip_actor(self.panel.streamlines_actor)
             self.panel.scene.add(self.panel.streamlines_actor)
 
             # Apply visibility toggle

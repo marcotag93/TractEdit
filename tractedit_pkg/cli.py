@@ -21,7 +21,10 @@ def gui_document_paths(
 
 def build_argument_parser() -> argparse.ArgumentParser:
     """Build the parser shared by GUI and headless entry points."""
-    parser = argparse.ArgumentParser(description="TractEdit - GUI")
+    parser = argparse.ArgumentParser(
+        description="TractEdit - GUI",
+        epilog="Documentation & CLI reference: https://tractedit.org/reference/",
+    )
     parser.add_argument(
         "bundle",
         nargs="?",
@@ -71,4 +74,13 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "without GUI. Use --anat to align to anatomical image grid."
         ),
     )
+    exports.add_argument("--stats-json", metavar="OUTPUT", help="Write bundle length statistics (mm).")
+    exports.add_argument("--centroid", metavar="OUTPUT", help="Save the aligned bundle centroid.")
+    exports.add_argument("--medoid", metavar="OUTPUT", help="Save the original MDF medoid streamline.")
+    exports.add_argument("--connectivity-out", metavar="JSON", help="Write endpoint connectivity counts.")
+    exports.add_argument("--verify-session", metavar="SESSION", help="Verify a session and its source hashes.")
+    parser.add_argument("--atlas", help="Label NIfTI for --connectivity-out.")
+    parser.add_argument("--include-roi", action="append", default=[], help="Require intersection with each ROI.")
+    parser.add_argument("--exclude-roi", action="append", default=[], help="Discard lines intersecting any ROI.")
+    parser.add_argument("--min-length", type=float, metavar="MM", help="Minimum physical length (inclusive).")
     return parser

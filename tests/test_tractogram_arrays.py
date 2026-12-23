@@ -24,6 +24,25 @@ def test_colour_range_representability(low, high, expected):
     assert colour_range(low, high) == expected
 
 
+def test_group_members_use_original_ids_and_reject_invalid_membership():
+    from tractedit_pkg.trx_groups import group_members
+
+    groups = {"A": np.array([4, 1]), "B": np.array([[1], [3]])}
+    assert group_members(groups, ("A", "B"), 5) == {1, 3, 4}
+    with pytest.raises(ValueError):
+        group_members({"C": np.array([[0, 1]])}, ("C",), 5)
+    with pytest.raises(ValueError, match="group 'A'"):
+        group_members(groups, ("A",), 4)
+
+
+@pytest.mark.parametrize("name", ["../group", "CON", "a.b", "", "a\\b", " leading"])
+def test_authored_group_names_are_portable(name):
+    from tractedit_pkg.trx_groups import valid_group_name
+
+    assert not valid_group_name(name)
+    assert valid_group_name("Arcuato sinistro_2")
+
+
 def test_streamline_components_follow_original_ids_without_mutating_source():
     values = np.arange(24, dtype=np.float64).reshape(6, 4)
     field = DataArray("streamline", "embeddings", values)
@@ -117,6 +136,82 @@ def test_table_model_is_read_only_and_uses_source_indices():
     assert model.data(model.index(1, 0)) == "0"
     assert model.data(model.index(1, 1)) == str(2**53 + 1)
     assert not model.flags(model.index(0, 1)) & Qt.ItemFlag.ItemIsEditable
+
+
+def test_table_model_formats_column_vector_membership_cleanly():
+    from tractedit_pkg.ui.tractogram_data import ArrayTableModel
+
+    field = DataArray("membership", "bundle", np.array([[4], [9]], dtype=np.int64))
+    model = ArrayTableModel(field, [1, 0])
+    assert model.data(model.index(0, 0)) == "9"
+    assert model.data(model.index(1, 0)) == "4"
+
+
+@pytest.mark.parametrize(
+    "patch,match",
+    [
+        ({"authored_trx_groups": {"../bad": np.array([0])}}, "Invalid authored TRX group"),
+        ({"authored_trx_groups": {"ok": np.array([2, 1])}}, "Invalid authored TRX group"),
+        ({"deleted_trx_groups": ["not_a_set"]}, "Invalid deleted TRX groups"),
+        ({"trx_group_filter": "not_a_tuple"}, "Invalid TRX group names"),
+        ({"trx_group_filter": ("dup", "dup")}, "Invalid TRX group names"),
+    ],
+)
+def test_validate_state_rejects_malformed_trx_groups(patch, match):
+    from tractedit_pkg.session import io as session_io, state as session_state
+
+    state = {
+        "streamline_count": 5,
+        "manual_visible_indices": {0, 1, 2, 3, 4},
+        "visible_indices": {0, 1, 2, 3, 4},
+        "selected_streamline_indices": set(),
+        "_inversion_active": False,
+        "_inversion_keeper_indices": set(),
+        "selection_radius_3d": 5.0,
+        "render_stride": 1,
+        "_skip_user_disabled": False,
+        "bundle_opacity": 1.0,
+        "image_opacity": 1.0,
+        "roi_layers": {},
+        "roi_opacities": {},
+        "roi_visibility": {},
+        "roi_states": {},
+        "roi_ids": {},
+        "sphere_params": {},
+        "rectangle_params": {},
+        "bundle_is_visible": True,
+        "image_is_visible": True,
+        "render_as_tubes": False,
+        "active_scalar_name": None,
+        "scalar_min_val": 0.0,
+        "scalar_max_val": 1.0,
+        "scalar_data_min": 0.0,
+        "scalar_data_max": 1.0,
+        "scalar_range_initialized": False,
+        "is_drawing_mode": False,
+        "is_eraser_mode": False,
+        "is_sphere_mode": False,
+        "is_rectangle_mode": False,
+        "current_drawing_roi": None,
+        "manual_roi_counter": 0,
+        "draw_brush_size": 1,
+        "auto_fill_voxels": False,
+        "parcellation_labels": {},
+        "parcellation_region_visibility": {},
+        "parcellation_main_labels": set(),
+        "parcellation_label_colors": {},
+        "parcellation_region_states": {},
+        "parcellation_connected_labels": set(),
+        "_parcellation_overlay_visible": False,
+        "odf_tunnel_is_visible": False,
+        "odf_tunnel_indices": None,
+        "current_color_mode": "DEFAULT",
+        "rendered_indices": np.array([0, 1, 2, 3, 4], dtype=np.int64),
+        "history": {"unified_undo_stack": [], "unified_redo_stack": []},
+    }
+    state.update(patch)
+    with pytest.raises(session_io.SessionError, match=match):
+        session_state.validate_state(state)
 
 
 @pytest.mark.parametrize(

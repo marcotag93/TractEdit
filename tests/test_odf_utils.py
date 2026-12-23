@@ -14,8 +14,55 @@ from tractedit_pkg.odf_utils import (
     generate_symmetric_sphere,
     compute_sh_basis,
     calculate_sh_order,
+    load_odf_coefficients,
     create_tunnel_mask,
 )
+
+
+def test_float32_odf_preserves_order_eight_peaks(tmp_path):
+    import nibabel as nib
+    from tractedit_pkg.session.io import SessionCancelled
+
+    raw = np.random.default_rng(42).integers(-1000, 1000, (2, 3, 4, 45), dtype=np.int16)
+    affine = np.diag([-2., 1.5, 3., 1.])
+    image = nib.Nifti1Image(raw, affine)
+    image.header.set_slope_inter(0.001, -0.07)
+    path = tmp_path / "odf.nii.gz"
+    nib.save(image, path)
+    expected = nib.load(path).get_fdata()
+    data, placement, order = load_odf_coefficients(path, lambda: False)
+    assert data.dtype == np.float32
+    assert order == 8
+    np.testing.assert_array_equal(placement, affine)
+    np.testing.assert_array_equal(data, expected.astype(np.float32))
+    basis = compute_sh_basis(generate_symmetric_sphere(subdivisions=2).vertices, order)
+    amplitudes = data @ basis.T
+    reference = expected @ basis.T
+    np.testing.assert_allclose(amplitudes, reference, atol=1e-6, rtol=0)
+    np.testing.assert_array_equal(amplitudes.argmax(axis=-1), reference.argmax(axis=-1))
+
+    checks = iter([False, False, True])
+    with pytest.raises(SessionCancelled):
+        load_odf_coefficients(path, lambda: next(checks))
+
+
+@pytest.mark.parametrize("suffix", [".nii", ".nii.gz"])
+def test_load_odf_coefficients_releases_handle_on_cancellation(tmp_path, suffix):
+    import nibabel as nib
+    from tractedit_pkg.session.io import SessionCancelled
+
+    path = tmp_path / f"odf{suffix}"
+    nib.save(
+        nib.Nifti1Image(np.ones((2, 2, 2, 6), dtype=np.float32), np.eye(4)),
+        path,
+    )
+    checks = iter([False, False, True])
+    with pytest.raises(SessionCancelled) as exc_info:
+        load_odf_coefficients(path, lambda: next(checks))
+    # Keep exception + traceback alive while unlinking to catch Windows handle locks.
+    path.unlink()
+    assert not path.exists()
+    assert exc_info.value is not None
 
 
 class TestSimpleSphere:
@@ -181,7 +228,14 @@ class TestComputeShBasis:
 
         np.testing.assert_array_equal(mrtrix3, tournier)
 
-    @pytest.mark.parametrize("basis_type", ["legacy", "descoteaux07", "unknown"])
+    def test_descoteaux_order_two_signed_orders(self):
+        vertices = np.array([[1., 2., 3.], [-3., 1., 2.]])
+        tournier = compute_sh_basis(vertices, 2)
+        expected = tournier[:, [0, 5, 4, 3, 2, 1]].copy()
+        expected[:, 2] *= -1
+        np.testing.assert_allclose(compute_sh_basis(vertices, 2, "descoteaux07"), expected)
+
+    @pytest.mark.parametrize("basis_type", ["legacy", "unknown"])
     def test_unsupported_basis_is_rejected(self, basis_type):
         """Unsupported conventions must not silently use Tournier07."""
         with pytest.raises(ValueError, match="Unsupported SH basis"):

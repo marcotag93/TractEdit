@@ -6,8 +6,7 @@ from importlib import import_module
 _MODULES = {
     "anatomical": (
         "MAX_VOXELS",
-        "MMAP_SLICE_CACHE_SIZE",
-        "MemoryMappedImage",
+        "AnatomicalImageMetadata",
         "_canonicalize_image",
         "_maybe_downsample_image",
         "AnatomicalImageLoaderThread",
@@ -27,7 +26,7 @@ _MODULES = {
         "Optional",
         "Tuple",
     ),
-    "bundle_stats": (
+    "bundle_math": (
         "MEDOID_SAMPLING_THRESHOLD",
         "MEDOID_SAMPLE_SIZE",
         "_MEDOID_DISTANCE_BATCH",
@@ -37,8 +36,10 @@ _MODULES = {
         "_historical_mdf_row_total",
         "_refine_historical_medoid_candidates",
         "_compute_medoid_totals",
-        "MedoidCalculationThread",
         "_compute_centroid_math",
+    ),
+    "bundle_stats": (
+        "MedoidCalculationThread",
         "_finalize_statistic_save",
         "calculate_and_save_statistic",
         "Qt",
@@ -115,8 +116,11 @@ _MODULES = {
         "Union",
     ),
     "density_map": (
+        "DensityCalculationCancelled",
         "density_image",
+        "density_image_from_streamlines",
         "density_grid_from_points",
+        "density_grid_from_streamlines",
     ),
 }
 _EXTERNAL_EXPORTS = {
@@ -133,8 +137,7 @@ _EXTERNAL_EXPORTS = {
 _EXPORTS = {name: module for module, names in _MODULES.items() for name in names}
 __all__ = [
     "MAX_VOXELS",
-    "MMAP_SLICE_CACHE_SIZE",
-    "MemoryMappedImage",
+    "AnatomicalImageMetadata",
     "AnatomicalImageLoaderThread",
     "load_roi_images",
     "MEDOID_SAMPLING_THRESHOLD",
@@ -148,8 +151,11 @@ __all__ = [
     "parse_numeric_tuple_from_string",
     "load_tractogram_sync",
     "save_tractogram_sync",
+    "DensityCalculationCancelled",
     "density_image",
+    "density_image_from_streamlines",
     "density_grid_from_points",
+    "density_grid_from_streamlines",
 ]
 
 

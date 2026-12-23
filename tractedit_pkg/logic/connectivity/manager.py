@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import struct
+import zlib
 from typing import TYPE_CHECKING, Optional, Dict, Tuple, Any, Iterable
 
 import numpy as np
@@ -11,6 +13,7 @@ import nibabel as nib
 from PyQt6.QtCore import Qt
 
 from .. import connectivity
+from ...endpoint_connectivity import count_connections, read_atlas
 from ...render_batch import batch_render
 from ...file_dialogs import choose_input
 from ...reference_grid import mask_spatial_metadata, validate_volume_geometry
@@ -38,31 +41,33 @@ def _has_valid_endpoints(streamline: Any) -> bool:
         return False
     return True
 
-def _read_atlas_c_int32(dataobj) -> np.ndarray:
-    """Read a file proxy sequentially into the native kernel's final layout."""
-    if not isinstance(dataobj, nib.arrayproxy.ArrayProxy) or len(dataobj.shape) != 3:
-        return np.asarray(dataobj, dtype=np.int32, order="C")
-    from nibabel.openers import ImageOpener
+def _gather_endpoints(streamlines, indices):
+    if isinstance(streamlines, nib.streamlines.ArraySequence):
+        points = streamlines._data
+        if points.ndim == 2 and points.shape[1] == 3:
+            idx = np.asarray(indices, dtype=np.intp)
+            lengths = streamlines._lengths[idx].astype(np.intp, copy=False)
+            positions = np.flatnonzero(lengths >= 2)
+            starts = streamlines._offsets[idx[positions]].astype(np.intp, copy=False)
+            first = points[starts]
+            last = points[starts + lengths[positions] - 1]
+            finite = np.isfinite(first).all(axis=1) & np.isfinite(last).all(axis=1)
+            if finite.all():
+                return positions, first, last
+            return positions[finite], first[finite], last[finite]
 
-    shape = dataobj.shape
-    axis = 2 if dataobj.order == "F" else 0
-    plane_size = int(np.prod(shape)) // shape[axis]
-    # Scaling can promote stored integers to float64. A single plane is the
-    # minimum sequential unit, even if an unusually large plane exceeds budget.
-    width = max(
-        1, connectivity._ATLAS_READ_BLOCK_BYTES // (plane_size * max(8, dataobj.dtype.itemsize))
-    )
-    result = np.empty(shape, dtype=np.int32, order="C")
-    spec = (shape, dataobj.dtype, dataobj.offset, dataobj.slope, dataobj.inter)
-    # One explicitly scoped stream avoids repeated decompression for .nii.gz.
-    with ImageOpener(dataobj.file_like) as stream:
-        proxy = nib.arrayproxy.ArrayProxy(stream, spec, mmap=False, order=dataobj.order)
-        for start in range(0, shape[axis], width):
-            slices = [slice(None)] * 3
-            slices[axis] = slice(start, min(start + width, shape[axis]))
-            slices = tuple(slices)
-            result[slices] = proxy[slices]
-    return result
+    positions, first, last = [], [], []
+    for position, index in enumerate(indices):
+        streamline = streamlines[int(index)]
+        if connectivity._has_valid_endpoints(streamline):
+            positions.append(position)
+            first.append(streamline[0])
+            last.append(streamline[-1])
+    return positions, first, last
+
+
+def _read_atlas_c_int32(dataobj) -> np.ndarray:
+    return read_atlas(dataobj, connectivity._ATLAS_READ_BLOCK_BYTES)
 
 
 class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
@@ -171,22 +176,16 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
 
         missing = requested[computed[requested] == 0]
         if missing.size:
-            valid_positions = []
-            start_points = []
-            end_points = []
-            for position, streamline_index in enumerate(missing):
-                streamline = mw.tractogram_data[int(streamline_index)]
-                if connectivity._has_valid_endpoints(streamline):
-                    valid_positions.append(position)
-                    start_points.append(streamline[0])
-                    end_points.append(streamline[-1])
+            valid_positions, start_points, end_points = _gather_endpoints(
+                mw.tractogram_data, missing
+            )
 
             inv_affine = self._invert_parcellation_affine()
             if inv_affine is None:
                 return None
             start_labels = np.zeros(len(missing), dtype=np.int32)
             end_labels = np.zeros(len(missing), dtype=np.int32)
-            if valid_positions:
+            if len(valid_positions):
                 valid_start, valid_end = connectivity._compute_endpoint_labels(
                     np.ascontiguousarray(start_points, dtype=np.float64),
                     np.ascontiguousarray(end_points, dtype=np.float64),
@@ -286,6 +285,13 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
             mw.vtk_panel.update_progress_status("Loading parcellation...")
             connectivity.QApplication.processEvents()
 
+            from ...session.io import source_stamp
+
+            try:
+                before_stamp = source_stamp(file_path)
+            except OSError:
+                before_stamp = None
+
             # Load NIfTI
             img = nib.load(file_path)
             try:
@@ -316,8 +322,25 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
             mw.parcellation_affine = affine
             mw.parcellation_spatial = spatial
             mw.parcellation_path = file_path
+            assoc_cache = getattr(mw, "_session_source_associations", None)
+            if isinstance(assoc_cache, dict):
+                association = None
+                if before_stamp is not None:
+                    from ...session.state import build_source_association
+
+                    try:
+                        association = build_source_association(
+                            file_path, [data, affine], before_stamp=before_stamp
+                        )
+                    except Exception:
+                        association = None
+                if association is not None:
+                    assoc_cache["parcellation"] = association
+                else:
+                    assoc_cache.pop("parcellation", None)
 
             # Try to load label names from FreeSurfer LUT
+            mw.custom_atlas_colors = {}
             mw.parcellation_labels = connectivity.parse_freesurfer_lut()
 
             # Add any labels found in parcellation but not in LUT
@@ -337,6 +360,10 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
                 f"Parcellation loaded: {os.path.basename(file_path)} "
                 f"({n_regions} regions)"
             )
+            if getattr(mw, "session_path", None):
+                mark_dirty = getattr(mw, "_mark_dirty", None)
+                if callable(mark_dirty):
+                    mark_dirty()
             mw._update_action_states()
             mw._update_bundle_info_display()
             mw._update_data_panel_display()
@@ -344,7 +371,10 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
             logger.info(f"Loaded parcellation: {file_path} with {n_regions} regions")
             return True
 
-        except (OSError, ValueError) as e:
+        except (
+            OSError, ValueError, MemoryError, EOFError, struct.error, zlib.error,
+            nib.filebasedimages.ImageFileError, nib.spatialimages.HeaderDataError,
+        ) as e:
             logger.error(f"Error loading parcellation: {e}", exc_info=True)
             connectivity.QMessageBox.critical(
                 mw, "Load Error", f"Could not load parcellation file:\n{e}"
@@ -360,6 +390,7 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
             clear_region_visibility=True,
         )
         mw._parcellation_data_version = getattr(mw, "_parcellation_data_version", 0) + 1
+        self._region_bounds_cache = None
 
         # Clear parcellation data
         mw.parcellation_data = None
@@ -367,6 +398,10 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
         mw.parcellation_affine = None
         mw.parcellation_spatial = None
         mw.parcellation_path = None
+        assoc_cache = getattr(mw, "_session_source_associations", None)
+        if isinstance(assoc_cache, dict):
+            assoc_cache.pop("parcellation", None)
+        mw.custom_atlas_colors = {}
         mw.parcellation_labels = {}
         mw.parcellation_connected_labels = set()
         mw.parcellation_region_visibility = {}
@@ -395,10 +430,16 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
         """
         mw = self.mw
 
+        had_parcellation = mw.parcellation_data is not None
         self._reset_parcellation_state()
 
         # Re-apply logic filters with skip protection against RAM exhaustion
         mw.roi_manager._apply_filters_with_skip_protection()
+
+        if had_parcellation and getattr(mw, "session_path", None):
+            mark_dirty = getattr(mw, "_mark_dirty", None)
+            if callable(mark_dirty):
+                mark_dirty()
 
         # Update UI
         mw._update_action_states()
@@ -486,13 +527,7 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
 
             # Count each pair symmetrically and each diagonal connection once.
             n_labels = len(nonzero_labels)
-            matrix = np.zeros((n_labels, n_labels), dtype=np.int32)
-            paired = (start_labels > 0) & (end_labels > 0)
-            starts = np.searchsorted(nonzero_labels, start_labels[paired])
-            ends = np.searchsorted(nonzero_labels, end_labels[paired])
-            np.add.at(matrix, (starts, ends), 1)
-            off_diagonal = starts != ends
-            np.add.at(matrix, (ends[off_diagonal], starts[off_diagonal]), 1)
+            matrix = count_connections(start_labels, end_labels, nonzero_labels)
             progress.setLabelText("Finalizing...")
             progress.setValue(90)
             connectivity.QApplication.processEvents()
@@ -634,10 +669,14 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
             mw.vtk_panel.update_progress_status("Recalculating parcellation intersections...")
             connectivity.QApplication.processEvents()
 
+            previous_contours = None
+            cache_key = getattr(mw, "_parcellation_overlay_cache_key", None)
+            if cache_key and cache_key[0] == self._endpoint_cache_owner():
+                previous_contours = (cache_key[0], mw.parcellation_region_actors.copy())
             self.invalidate_parcellation_cache(clear_region_states=True)
             mw.roi_manager.apply_logic_filters()
 
-            if not self.create_parcellation_overlay():
+            if not self.create_parcellation_overlay(previous_contours=previous_contours):
                 return False
 
             connected_labels = mw.parcellation_connected_labels
@@ -676,9 +715,10 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
             label: The parcellation region label ID.
             mode: The logic mode to set.
         """
-        mw = self.mw
+        self.set_region_logic_modes([label], mode)
 
-        # Only allow filter operations when parcellation overlay is visible
+    def set_region_logic_modes(self, labels, mode):
+        mw = self.mw
         overlay_visible = getattr(mw, "_parcellation_overlay_visible", False)
         if not overlay_visible:
             mw.vtk_panel.update_status(
@@ -694,15 +734,39 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
         if not hasattr(mw, "parcellation_region_intersection_cache"):
             mw.parcellation_region_intersection_cache = {}
 
+        changed = False
+        for label in labels:
+            if self._update_region_logic_mode(label, mode):
+                changed = True
+        if changed:
+            mark_dirty = getattr(mw, "_mark_dirty", None)
+            if callable(mark_dirty):
+                mark_dirty()
+            mw.roi_manager._apply_filters_with_skip_protection()
+            if mw.data_tree_widget:
+                with signals_blocked(mw.data_tree_widget):
+                    mw._update_data_panel_display()
+
+    def _update_region_logic_mode(self, label, mode):
+        mw = self.mw
         region_name = mw.parcellation_labels.get(label, f"Region_{label}")
 
         if mode == "none":
             # Clear filter for THIS specific region only
-            if label in mw.parcellation_region_states:
-                del mw.parcellation_region_states[label]
+            if label not in mw.parcellation_region_states:
+                return False
+            del mw.parcellation_region_states[label]
             mw.vtk_panel.update_status(f"{region_name}: filter removed")
 
         elif mode == "include":
+            prev = mw.parcellation_region_states.get(label)
+            if (
+                prev is not None
+                and prev.get("include")
+                and not prev.get("exclude")
+                and label in mw.parcellation_region_intersection_cache
+            ):
+                return False
             if label not in mw.parcellation_region_states:
                 mw.parcellation_region_states[label] = {
                     "include": False,
@@ -718,11 +782,19 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
                 success = self.compute_region_intersection(label)
                 if not success:
                     mw.parcellation_region_states[label]["include"] = False
-                    return
+                    return False
 
             mw.vtk_panel.update_status(f"{region_name}: set as INCLUDE")
 
         elif mode == "exclude":
+            prev = mw.parcellation_region_states.get(label)
+            if (
+                prev is not None
+                and prev.get("exclude")
+                and not prev.get("include")
+                and label in mw.parcellation_region_intersection_cache
+            ):
+                return False
             if label not in mw.parcellation_region_states:
                 mw.parcellation_region_states[label] = {
                     "include": False,
@@ -738,14 +810,11 @@ class ConnectivityManager(ConnectivityExportMixin, ConnectivityOverlayMixin):
                 success = self.compute_region_intersection(label)
                 if not success:
                     mw.parcellation_region_states[label]["exclude"] = False
-                    return
+                    return False
 
             mw.vtk_panel.update_status(f"{region_name}: set as EXCLUDE")
 
-        # Apply filters with skip protection against RAM exhaustion
-        mw.roi_manager._apply_filters_with_skip_protection()
+        else:
+            return False
 
-        # Update data panel with signals blocked to prevent cascading callbacks
-        if mw.data_tree_widget:
-            with signals_blocked(mw.data_tree_widget):
-                mw._update_data_panel_display()
+        return True

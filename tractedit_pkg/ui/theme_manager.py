@@ -281,58 +281,32 @@ _THEME_VALUES = {
     "bright": ("#ffffff", "#ff0000"),
     "window": ("#2d2d2d", "#f0f0f0"),
     "text": ("#dddddd", "#1e1e1e"),
-    "menubar_item_rule": (
-        "",
-        "QMenuBar::item { background-color: transparent; color: #1e1e1e; }",
-    ),
     "raised": ("#3d3d3d", "#e0e0e0"),
-    "menubar_selected_text": ("", "color: #1e1e1e;"),
     "base": ("#2d2d2d", "#ffffff"),
-    "border": ("#555555", "#c0c0c0"),
-    "menu_item_rule": (
-        "",
-        "QMenu::item { color: #1e1e1e; padding: 4px 20px 4px 20px; }",
-    ),
-    "highlight": ("#2a82da", "#0078d7"),
-    "menu_selected_text": ("", "color: #ffffff;"),
-    "menu_disabled_rules": (
-        "",
-        (
-            "QMenu::item:disabled { color: #a0a0a0; } QMenu::separator { height: 1px; "
-            "background-color: #d0d0d0; margin: 4px 10px; }"
-        ),
-    ),
-    "scrollbar_hover": ("#666666", "#a0a0a0"),
-    "dock_icons_rule": (
-        "QDockWidget { titlebar-close-icon: none; titlebar-normal-icon: none; }",
-        "",
-    ),
-    "tree_colors": ("background-color: #2d2d2d; color: #dddddd;", ""),
-    "selection": ("#2a82da", "#4a6984"),
+    "border": ("#a0a0a0", "#666666"),
+    "hairline": ("#42454a", "#d0d4da"),
+    "header_bg": ("#333538", "#e8eaed"),
+    "grip": ("#6e737b", "#8e959f"),
+    "disabled": ("#aaaaaa", "#606060"),
+    "highlight": ("#267bb9", "#006ab8"),
+    "link": ("#82c8ff", "#005a99"),
+    "accent": ("#44cbd7", "#006673"),
+    "focus": ("#b0dcff", "#0c2d57"),
+    "active": ("#10828d", "#44878f"),
+    "active_hover": ("#27869e", "#50909a"),
+    "scrollbar_hover": ("#aaaaaa", "#606060"),
+    "selection": ("#267bb9", "#4a6984"),
     "tree_background_color": ("rgba(255, 255, 255, 0.05)", "rgba(0, 0, 0, 0.03)"),
-    "selection_hover": ("#3a92ea", "#557ba0"),
+    "selection_hover": ("#277bb6", "#486f94"),
     "button": ("#3d3d3d", "#f0f0f0"),
     "button_hover": ("#4d4d4d", "#e8e8e8"),
-    "button_hover_border": ("#666666", "#b0b0b0"),
     "button_checked": ("#2d2d2d", "#d0d0d0"),
-    "button_checked_border": ("#444444", "#a0a0a0"),
-    "groove_border": ("#555555", "#bbb"),
     "groove": ("#2d2d2d", "#e0e0e0"),
     "label": ("#dddddd", "#333333"),
-    "spinbox_button_rules": (
-        (
-            "QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { "
-            "background-color: #3d3d3d; border: 1px solid #555555; } "
-            "QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover { "
-            "background-color: #4d4d4d; }"
-        ),
-        "",
-    ),
-    "progress_border": ("#555", "#c0c0c0"),
-    "progress_background": ("#333", "#f0f0f0"),
-    "progress_text": ("white", "#333333"),
+    "progress_fill": ("#087a85", "#44878f"),
+    "progress_background": ("#242424", "#f0f0f0"),
+    "progress_text": ("#ffffff", "#101010"),
     "dialog": ("#2b2b2b", "#f5f5f5"),
-    "dialog_track": ("#333", "#e0e0e0"),
     "dialog_button": ("#444", "#e0e0e0"),
     "dialog_button_text": ("#ddd", "#333333"),
     "dialog_button_hover": ("#555", "#d0d0d0"),
@@ -347,12 +321,13 @@ def _tokens(is_dark):
 
 _MENU_QSS = """
     QMenuBar {{ background-color: {window}; color: {text}; }}
-    {menubar_item_rule}
-    QMenuBar::item:selected {{ background-color: {raised}; {menubar_selected_text} }}
+    QMenuBar::item {{ background-color: transparent; color: {text}; }}
+    QMenuBar::item:selected {{ background-color: {raised}; color: {text}; }}
     QMenu {{ background-color: {base}; color: {text}; border: 1px solid {border}; }}
-    {menu_item_rule}
-    QMenu::item:selected {{ background-color: {highlight}; {menu_selected_text} }}
-    {menu_disabled_rules}
+    QMenu::item {{ color: {text}; padding: 4px 20px; }}
+    QMenu::item:selected {{ background-color: {highlight}; color: white; }}
+    QMenu::item:disabled, QMenuBar::item:disabled {{ background-color: {base}; color: {disabled}; }}
+    QMenu::separator {{ height: 1px; background-color: {border}; margin: 4px 10px; }}
 """
 
 _TOOLTIP_QSS = "QToolTip {{ color: {text}; background-color: {base}; border: 1px solid {border}; }}"
@@ -365,7 +340,10 @@ _WIDGETS_QSS = """
     QScrollBar::handle:horizontal {{ background: {border}; min-width: 20px; border-radius: 4px; }}
     QScrollBar::handle:horizontal:hover {{ background: {scrollbar_hover}; }}
     QScrollBar::add-line, QScrollBar::sub-line {{ background: none; border: none; }}
-    {dock_icons_rule}
+    QLabel#dataInfo, QLineEdit#rasCoordinates {{ border: 1px solid {border}; padding: 2px; }}
+    QLineEdit#rasCoordinates:focus {{ border: 2px solid {focus}; padding: 1px; }}
+    QLineEdit#dataSearch {{ background-color: {palette_base}; color: {text}; border: 1px solid {hairline}; border-radius: 4px; padding: 3px 6px; margin: 4px 6px 0px 6px; }}
+    QLineEdit#dataSearch:focus {{ border: 2px solid {focus}; padding: 2px 5px; }}
     QDockWidget::title {{ background-color: {raised}; padding: 4px; }}
 """
 
@@ -378,7 +356,9 @@ _MACOS_WIDGETS_QSS = """
 """
 
 _TREE_QSS = """
-    QTreeWidget {{ outline: 0; {tree_colors} }}
+    QTreeWidget {{ background-color: {base}; color: {text}; border: none; border-top: 2px solid transparent; outline: 0; }}
+    QTreeWidget:focus {{ border: none; border-top: 2px solid {focus}; outline: 0; }}
+    QTreeWidget QHeaderView::section {{ background-color: {header_bg}; color: {text}; border: none; border-bottom: 1px solid {hairline}; padding: 5px 8px; font-weight: 600; }}
     QTreeWidget::item {{ padding: 4px; border-radius: 4px; }}
     QTreeWidget::item:selected {{ background-color: {selection}; color: white; border: none; }}
     QTreeWidget::item:selected:!active {{ background-color: {selection}; color: white; border: none; }}
@@ -388,33 +368,42 @@ _TREE_QSS = """
 
 _BUTTON_QSS = """
     QToolButton {{ background-color: {button}; border: 1px solid {border}; border-radius: 5px; padding: 2px; margin-left: 5px; }}
-    QToolButton:hover {{ background-color: {button_hover}; border: 1px solid {button_hover_border}; }}
-    QToolButton:checked {{ background-color: {button_checked}; border: 1px inset {button_checked_border}; padding: 3px 1px 1px 3px; }}
+    QToolButton:hover {{ background-color: {button_hover}; border: 1px solid {border}; }}
+    QToolButton:checked {{ background-color: {button_checked}; border: 1px inset {border}; padding: 3px 1px 1px 3px; }}
+    QToolButton:focus {{ border: 2px solid {focus}; }}
+    QToolButton:disabled {{ color: {disabled}; background-color: {window}; border-color: {disabled}; }}
 """
 
 _SLIDER_QSS = """
-    QSlider::groove:horizontal {{ border: 1px solid {groove_border}; height: 6px; background: {groove}; margin: 0px; border-radius: 3px; }}
-    QSlider::handle:horizontal {{ background: #05B8CC; border: 1px solid #049dad; width: 14px; margin: -5px 0; border-radius: 7px; }}
-    QSlider::handle:horizontal:hover {{ background: #06d4eb; }}
+    QSlider::groove:horizontal {{ border: 1px solid {border}; height: 6px; background: {groove}; margin: 0px; border-radius: 3px; }}
+    QSlider::handle:horizontal {{ background: {accent}; border: 1px solid {accent}; width: 14px; margin: -5px 0; border-radius: 7px; }}
+    QSlider::handle:horizontal:hover {{ background: {accent}; border-color: {text}; }}
+    QSlider::handle:horizontal:focus {{ background: {focus}; border: 2px solid {text}; }}
+    QSlider::handle:horizontal:disabled {{ background: {disabled}; border-color: {disabled}; }}
 """
 
 _SPINBOX_QSS = """
     QDoubleSpinBox {{ background-color: {base}; color: {label}; border: 1px solid {border}; border-radius: 3px; padding: 2px; }}
-    {spinbox_button_rules}
+    QDoubleSpinBox:focus {{ border: 2px solid {focus}; padding: 1px; }}
+    QDoubleSpinBox:disabled {{ color: {disabled}; background-color: {window}; }}
+    QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ background-color: {raised}; border: 1px solid {border}; }}
+    QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{ background-color: {button_hover}; }}
 """
 
 _BAR_QSS = """
-    QProgressBar {{ border: 1px solid {progress_border}; border-radius: 4px; background-color: {progress_background}; color: {progress_text}; text-align: center; font-size: 10px; }}
-    QProgressBar::chunk {{ background-color: #05B8CC; }}
+    QProgressBar {{ border: 1px solid {border}; border-radius: 4px; background-color: {progress_background}; color: {progress_text}; selection-color: {progress_text}; text-align: center; font-size: 10px; }}
+    QProgressBar::chunk {{ background-color: {progress_fill}; }}
 """
 
 _DIALOG_QSS = """
     QProgressDialog {{ background-color: {dialog}; color: {label}; }}
     QLabel {{ color: {label}; font-size: 12px; font-weight: bold; margin-bottom: 5px; }}
-    QProgressBar {{ border: 1px solid {progress_border}; border-radius: 4px; background-color: {dialog_track}; color: {progress_text}; text-align: center; font-size: 12px; height: 25px; }}
-    QProgressBar::chunk {{ background-color: #05B8CC; border-radius: 3px; }}
-    QPushButton {{ background-color: {dialog_button}; color: {dialog_button_text}; border: 1px solid {progress_border}; border-radius: 4px; padding: 4px 12px; }}
+    QProgressBar {{ border: 1px solid {border}; border-radius: 4px; background-color: {progress_background}; color: {progress_text}; selection-color: {progress_text}; text-align: center; font-size: 12px; height: 25px; }}
+    QProgressBar::chunk {{ background-color: {progress_fill}; border-radius: 3px; }}
+    QPushButton {{ background-color: {dialog_button}; color: {dialog_button_text}; border: 1px solid {border}; border-radius: 4px; padding: 4px 12px; }}
     QPushButton:hover {{ background-color: {dialog_button_hover}; }}
+    QPushButton:focus {{ border: 2px solid {focus}; }}
+    QPushButton:disabled {{ color: {disabled}; background-color: {window}; }}
 """
 
 
@@ -487,15 +476,15 @@ class ThemeManager:
                 macos_dark = _macos_system_is_dark(app)
                 if macos_dark is not None:
                     return macos_dark
-                hints = getattr(app, "styleHints", lambda: None)()
-                scheme_fn = getattr(hints, "colorScheme", None)
-                if callable(scheme_fn):
-                    scheme = scheme_fn()
-                    if scheme == Qt.ColorScheme.Dark:
-                        return True
-                    if scheme == Qt.ColorScheme.Light:
-                        return False
-            color = app.palette().color(QPalette.ColorRole.Window)
+            hints = getattr(app, "styleHints", lambda: None)()
+            scheme_fn = getattr(hints, "colorScheme", None)
+            if callable(scheme_fn):
+                scheme = scheme_fn()
+                if scheme == Qt.ColorScheme.Dark:
+                    return True
+                if scheme == Qt.ColorScheme.Light:
+                    return False
+            color = app.style().standardPalette().color(QPalette.ColorRole.Window)
             return self._calculate_luminance(color) < 128
         return False
 
@@ -522,19 +511,7 @@ class ThemeManager:
             if sys.platform == "darwin":
                 _set_macos_appearance(app, self._current_mode)
 
-            if self._current_mode == ThemeMode.SYSTEM:
-                if sys.platform == "darwin":
-                    self._apply_palette(app, self._system_is_dark())
-                else:
-                    # Reset to system default palette
-                    app.setPalette(app.style().standardPalette())
-                    # On Windows, menus don't properly inherit palette colors,
-                    # so we need to apply minimal menu styling based on detected theme
-                    app.setStyleSheet(self._get_system_menu_stylesheet())
-            elif self._current_mode == ThemeMode.DARK:
-                self._apply_dark_palette(app)
-            else:
-                self._apply_light_palette(app)
+            self._apply_palette(app, self.is_dark_theme())
 
             self._sync_theme_actions()
             # Update all themed components
@@ -566,7 +543,7 @@ class ThemeManager:
                 obj.blockSignals(was_blocked)
 
     def _connect_system_theme_changes(self, app: QApplication) -> None:
-        if sys.platform != "darwin" or getattr(self, "_system_theme_connected", False):
+        if getattr(self, "_system_theme_connected", False):
             return
         hints = getattr(app, "styleHints", lambda: None)()
         signal = getattr(hints, "colorSchemeChanged", None)
@@ -653,13 +630,13 @@ class ThemeManager:
             role.ToolTipBase: tokens["base"], role.ToolTipText: tokens["palette_text"],
             role.Text: tokens["palette_text"], role.Button: tokens["window"],
             role.ButtonText: tokens["palette_text"], role.BrightText: tokens["bright"],
-            role.Link: tokens["highlight"], role.Highlight: tokens["highlight"],
+            role.Link: tokens["link"], role.Highlight: tokens["highlight"],
             role.HighlightedText: "#ffffff",
         }
         for color_role, color in colors.items():
             palette.setColor(color_role, QColor(color))
         for color_role in (role.WindowText, role.Text, role.ButtonText, role.HighlightedText):
-            palette.setColor(QPalette.ColorGroup.Disabled, color_role, QColor("#7f7f7f"))
+            palette.setColor(QPalette.ColorGroup.Disabled, color_role, QColor(tokens["disabled"]))
         app.setPalette(palette)
         app.setStyleSheet(self._application_stylesheet(is_dark))
 
@@ -672,13 +649,9 @@ class ThemeManager:
         tokens = _tokens(is_dark)
         if not is_macos:
             return (_TOOLTIP_QSS + _MENU_QSS + _WIDGETS_QSS).format(**tokens)
-        mac_tokens = {**tokens, "dock_icons_rule": ""}
         return (
             _TOOLTIP_QSS + _MENU_QSS + _WIDGETS_QSS + _MACOS_WIDGETS_QSS
-        ).format(**mac_tokens)
-
-    def _get_system_menu_stylesheet(self) -> str:
-        return _MENU_QSS.format(**_tokens(self._system_is_dark()))
+        ).format(**tokens)
 
     def _update_themed_components(self) -> None:
         """Updates all components that need theme-specific styling."""
@@ -723,32 +696,8 @@ class ThemeManager:
     def _update_toolbar_styles(self) -> None:
         """Updates toolbar component styles based on current theme."""
         mw = self.mw
-        is_dark = self.is_dark_theme()
-
-        label_color = _tokens(is_dark)["label"]
-
-        # Update "Brush:" text label
-        if hasattr(mw, "brush_label"):
-            mw.brush_label.setStyleSheet(f"font-weight: bold; color: {label_color};")
-
-        # Update brush size value label (keeps cyan color)
         if hasattr(mw, "brush_size_label"):
-            mw.brush_size_label.setStyleSheet(
-                "font-weight: bold; color: #00BCD4; font-size: 13px; min-width: 15px;"
-            )
-
-        # Update sphere radius label
-        if hasattr(mw, "sphere_radius_container"):
-            for child in mw.sphere_radius_container.children():
-                if hasattr(child, "setStyleSheet") and hasattr(child, "text"):
-                    if callable(getattr(child, "text", None)):
-                        try:
-                            if child.text() == "Radius:":
-                                child.setStyleSheet(
-                                    f"font-weight: bold; color: {label_color};"
-                                )
-                        except (AttributeError, RuntimeError):
-                            logger.debug("Failed to update sphere radius label style.")
+            mw.brush_size_label.setStyleSheet(self.brush_value_style())
 
         # Update slider style
         if hasattr(mw, "brush_size_slider"):
@@ -761,12 +710,30 @@ class ThemeManager:
     def _update_data_panel_styles(self) -> None:
         """Updates data panel styles based on current theme."""
         mw = self.mw
-        if hasattr(mw, "data_tree_widget"):
-            mw.data_tree_widget.setStyleSheet(self.tree_style(self.is_dark_theme()))
+        is_dark = self.is_dark_theme()
+        style = self.tree_style(is_dark)
+        panel = getattr(mw, "data_panel_manager", None)
+        trees = (getattr(mw, "data_tree_widget", None), getattr(panel, "mesh_inspector", None))
+        for tree in trees:
+            if tree is not None:
+                tree.setStyleSheet(style)
+        splitter = getattr(panel, "data_splitter", None)
+        if splitter is not None and hasattr(splitter, "set_dark_theme"):
+            splitter.set_dark_theme(is_dark)
 
     @staticmethod
     def tree_style(is_dark: bool) -> str:
         return _TREE_QSS.format(**_tokens(is_dark))
+
+    @staticmethod
+    def splitter_colors(is_dark: bool) -> tuple[str, str, str, str]:
+        tokens = _tokens(is_dark)
+        return (
+            tokens["window"],
+            tokens["hairline"],
+            tokens["grip"],
+            tokens["focus"],
+        )
 
     def _update_vtk_panel_styles(self) -> None:
         """Updates VTK panel overlay styles based on current theme."""
@@ -789,25 +756,10 @@ class ThemeManager:
 
     def get_button_style_active(self) -> str:
         """Returns the active button style for the current theme."""
-        # Active style is the same for both themes (cyan accent)
-        return """
-            QToolButton {
-                background-color: rgb(0, 188, 212);
-                border: 1px solid #00ACC1;
-                border-radius: 5px;
-                padding: 2px;
-                margin-left: 5px;
-            }
-            QToolButton:hover {
-                background-color: rgb(0, 172, 193);
-                border: 1px solid #0097A7;
-            }
-            QToolButton:checked {
-                background-color: rgb(0, 151, 167);
-                border: 1px inset #00838F;
-                padding: 3px 1px 1px 3px;
-            }
-        """
+        tokens = _tokens(self.is_dark_theme())
+        active = dict(tokens, button=tokens["active"], button_hover=tokens["active_hover"],
+                      button_checked=tokens["active"])
+        return _BUTTON_QSS.format(**active)
 
     def get_slider_style(self) -> str:
         """Returns the slider style for the current theme."""
@@ -833,28 +785,13 @@ class ThemeManager:
     def dialog_style(is_dark: bool) -> str:
         return _DIALOG_QSS.format(**_tokens(is_dark))
 
-    @staticmethod
-    def initial_slider_style() -> str:
-        return """
-            QSlider::groove:horizontal { border: 1px solid #c0c0c0; height: 6px; background: #e0e0e0; border-radius: 3px; }
-            QSlider::handle:horizontal { background: #00BCD4; border: 1px solid #00ACC1; width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; }
-            QSlider::handle:horizontal:hover { background: #00ACC1; }
-        """
-
-    @staticmethod
-    def initial_spinbox_style() -> str:
-        return """
-            QDoubleSpinBox { border: 1px solid #00BCD4; border-radius: 4px; padding: 2px 5px; background: white; font-weight: bold; color: #00838F; }
-            QDoubleSpinBox:focus { border: 2px solid #00ACC1; }
-            QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { width: 18px; border: none; background: #e0f7fa; }
-            QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover { background: #b2ebf2; }
-        """
-
-    @staticmethod
-    def brush_value_style() -> str:
-        return """
-            QLabel { font-weight: bold; color: #00BCD4; font-size: 13px; min-width: 15px; }
-        """
+    def brush_value_style(self) -> str:
+        tokens = _tokens(self.is_dark_theme())
+        return (
+            f"QLabel {{ font-weight: bold; color: {tokens['accent']}; "
+            f"font-size: 13px; min-width: 15px; }} "
+            f"QLabel:disabled {{ color: {tokens['disabled']}; }}"
+        )
 
     def initialize_theme(self) -> None:
         """Initializes the theme on application startup."""

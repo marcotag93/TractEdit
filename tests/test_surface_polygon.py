@@ -32,6 +32,14 @@ def test_surface_polygon_side_and_invalid_boundary():
         surface.region([0, 1, 0, 2, 0], 0)
 
 
+def test_surface_path_tie_and_disconnected_sheets():
+    vertices = [[0, 0, 0], [1, 1, 0], [1, -1, 0], [2, 0, 0]]
+    surface = Surface(vertices * 2, [[0, 1, 2], [1, 2, 3], [4, 5, 6]])
+    assert surface.path(0, 3) == [0, 1, 3]
+    with pytest.raises(ValueError, match="disconnected"):
+        surface.path(0, 4)
+
+
 def test_surface_polygon_pair(tmp_path):
     surface = tetrahedron()
     region = dict(

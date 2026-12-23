@@ -112,3 +112,48 @@ def translate_camera_to_plane(
     plane_normal = plane_normal / normal_length
     offset = np.dot(plane_point - focal_point, plane_normal) * plane_normal
     return position + offset, focal_point + offset
+
+
+def is_axis_aligned_affine(affine: np.ndarray, atol: float = 1e-5) -> bool:
+    """Return True when the linear 3x3 block is positive diagonal (RAS+ aligned)."""
+    matrix = np.asarray(affine, dtype=np.float64)
+    if matrix.shape != (4, 4) or not np.all(np.isfinite(matrix)):
+        return False
+    linear = matrix[:3, :3]
+    diag = np.diag(linear)
+    if np.any(diag <= 0.0):
+        return False
+    off_diag = linear - np.diag(diag)
+    scales = np.maximum(np.linalg.norm(linear, axis=0), 1e-12)
+    return bool(np.all(np.abs(off_diag) <= atol * scales[None, :]))
+
+
+def volume_ras_bounds(
+    shape: Tuple[int, int, int],
+    affine: np.ndarray,
+    *,
+    half_voxel: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (min_ras, max_ras) across all eight volume corners."""
+    matrix = np.asarray(affine, dtype=np.float64)
+    offset = 0.5 if half_voxel else 0.0
+    limits = [(-offset, float(dim - 1) + offset) for dim in shape[:3]]
+    corners = np.array(
+        [
+            [x, y, z, 1.0]
+            for x in limits[0]
+            for y in limits[1]
+            for z in limits[2]
+        ],
+        dtype=np.float64,
+    )
+    world = (matrix @ corners.T).T[:, :3]
+    return world.min(axis=0), world.max(axis=0)
+
+
+def world_ras_step_sizes(affine: np.ndarray) -> np.ndarray:
+    """Return nominal millimetre step sizes along world RAS X, Y, Z."""
+    linear = np.asarray(affine, dtype=np.float64)[:3, :3]
+    inv_linear = np.linalg.inv(linear)
+    norms = np.linalg.norm(inv_linear, axis=0)
+    return 1.0 / np.maximum(norms, np.finfo(np.float64).eps)

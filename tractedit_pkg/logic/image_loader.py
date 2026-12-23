@@ -42,9 +42,11 @@ _ROI_ROLLBACK_ATTRS = (
     "unified_redo_stack",
     "_visibility_version",
     "_skip_user_disabled",
+    "_skip_user_override",
     "render_stride",
+    "render_skip_percent",
     "_last_visibility_version",
-    "_last_render_stride",
+    "_last_render_sampling",
     "_last_color_mode",
     "_last_active_scalar",
     "_last_tube_mode",
@@ -261,6 +263,10 @@ class ImageLoaderManager:
 
             completed = True
             loader_thread.begin_result()
+            take_association = getattr(loader_thread, "take_source_association", None)
+            source_association = (
+                take_association() if callable(take_association) else None
+            )
             previous_image = {
                 "anatomical_image_data": mw.anatomical_image_data,
                 "anatomical_image_affine": mw.anatomical_image_affine,
@@ -269,8 +275,11 @@ class ImageLoaderManager:
                 "anatomical_reference_grid": mw.anatomical_reference_grid,
                 "image_is_visible": mw.image_is_visible,
             }
+            display = getattr(mw.vtk_panel, "slice_manager", None)
+            previous_window_level = getattr(display, "window_level", None)
 
             roi_state = {}
+            roi_parameters = {}
             drawing_state = {}
             drawing_actions = {}
             drawing_buttons = {}
@@ -282,6 +291,10 @@ class ImageLoaderManager:
                         roi_state[name] = (
                             value.copy() if isinstance(value, (dict, set, list)) else value
                         )
+                for name in ("sphere_params_per_roi", "rectangle_params_per_roi"):
+                    registry = getattr(mw.vtk_panel, name, None)
+                    if isinstance(registry, dict):
+                        roi_parameters[name] = registry.copy()
                 drawing_state = {
                     name: getattr(mw, name)
                     for name in _DRAWING_STATE_ATTRS
@@ -340,6 +353,9 @@ class ImageLoaderManager:
                 )
 
                 if mw.vtk_panel:
+                    seed_stats = getattr(display, "seed_intensity_stats", None)
+                    if callable(seed_stats):
+                        seed_stats(data["data"], data.get("intensity_ranges"))
                     with defer_render(mw.vtk_panel):
                         if anatomical_display is None:
                             mw.vtk_panel.update_anatomical_slices()
@@ -381,6 +397,20 @@ class ImageLoaderManager:
 
                 progress.close()
                 committed = True
+                assoc_cache = getattr(mw, "_session_source_associations", None)
+                if isinstance(assoc_cache, dict):
+                    if source_association is not None:
+                        assoc_cache["anatomy"] = source_association
+                    else:
+                        assoc_cache.pop("anatomy", None)
+                if anatomical_display is None and data.get("path"):
+                    add_recent = getattr(mw, "_add_recent_file", None)
+                    if callable(add_recent):
+                        add_recent(data["path"])
+                    if getattr(mw, "session_path", None):
+                        mark_dirty = getattr(mw, "_mark_dirty", None)
+                        if callable(mark_dirty):
+                            mark_dirty()
 
             except Exception as e:
                 was_cancelled = loader_thread.is_cancelled
@@ -389,6 +419,8 @@ class ImageLoaderManager:
                 if roi_clear_started:
                     for name, value in roi_state.items():
                         setattr(mw, name, value)
+                    for name, value in roi_parameters.items():
+                        getattr(mw.vtk_panel, name).update(value)
                 if roi_clear_started or drawing_reset_started:
                     for name, value in drawing_state.items():
                         setattr(mw, name, value)
@@ -436,6 +468,8 @@ class ImageLoaderManager:
                                 mw.vtk_panel.set_anatomical_slice_visibility(
                                     mw.image_is_visible
                                 )
+                            if previous_window_level is not None:
+                                display.set_window_level(*previous_window_level)
                     except Exception:
                         logger.warning("Failed to restore previous anatomical actors.")
                 if roi_clear_started and mw.vtk_panel:
@@ -546,6 +580,9 @@ class ImageLoaderManager:
             mw.anatomical_mmap_image.clear_cache()
         mw.anatomical_mmap_image = None
         mw.image_is_visible = True  # Reset visibility flag
+        assoc_cache = getattr(mw, "_session_source_associations", None)
+        if isinstance(assoc_cache, dict):
+            assoc_cache.pop("anatomy", None)
 
         if mw.vtk_panel:
             mw.vtk_panel.clear_anatomical_slices()
@@ -556,6 +593,11 @@ class ImageLoaderManager:
             if not mw.tractogram_data and mw.vtk_panel.scene:
                 mw.vtk_panel.scene.reset_camera()
 
+        if notify and getattr(mw, "session_path", None):
+            mark_dirty = getattr(mw, "_mark_dirty", None)
+            if callable(mark_dirty):
+                mark_dirty()
+
         mw._update_bundle_info_display()
         mw._update_action_states()
 
@@ -564,7 +606,7 @@ class ImageLoaderManager:
         loaded_rois: List[Tuple[np.ndarray, np.ndarray, str]],
         *,
         interactive: bool,
-    ) -> None:
+    ) -> int:
         """Reorient and register loaded ROI volumes onto the main window."""
         mw = self.mw
         mw_mod = _mw_mod()
@@ -574,6 +616,7 @@ class ImageLoaderManager:
             if (interactive or mw.anatomical_image_path)
             else None
         )
+        added = 0
 
         for loaded_roi in loaded_rois:
             roi_data, roi_affine, roi_path = loaded_roi
@@ -590,9 +633,6 @@ class ImageLoaderManager:
                         f"ROI '{os.path.basename(roi_path)}' is already loaded."
                     )
                 continue
-
-            mw.roi_visibility[roi_path] = True
-            mw.roi_opacities[roi_path] = 0.5  # Default ROI opacity
 
             if interactive and mw.vtk_panel:
                 mw.vtk_panel.update_progress_status(
@@ -637,6 +677,8 @@ class ImageLoaderManager:
                     "T_main_to_roi": T_main_to_roi,
                 }
                 mw.roi_visibility[roi_path] = True
+                mw.roi_opacities[roi_path] = 0.5  # Default ROI opacity
+                added += 1
 
                 if mw.vtk_panel:
                     if interactive:
@@ -669,8 +711,6 @@ class ImageLoaderManager:
                         "Load Error",
                         f"Could not invert affine matrix for {os.path.basename(roi_path)}.",
                     )
-                    if roi_path in mw.roi_visibility:
-                        del mw.roi_visibility[roi_path]
                 else:
                     logger.error(f"Error processing ROI {roi_path}: {e}")
                     mw_mod.QMessageBox.warning(
@@ -690,19 +730,22 @@ class ImageLoaderManager:
                 )
                 continue
 
-    def load_roi_files(self, roi_paths: List[str]) -> None:
+        return added
+
+    def load_roi_files(self, roi_paths: List[str]) -> int:
         """Load initial ROI files specified via CLI arguments."""
         mw = self.mw
         mw_mod = _mw_mod()
         valid_rois = [p for p in roi_paths if os.path.exists(p)]
         if not valid_rois:
             logger.warning("No valid ROI paths found in arguments.")
-            return
+            return 0
 
         logger.info(f"Loading initial ROIs: {valid_rois}")
         loaded_rois = mw_mod.file_io.load_roi_images(mw, file_paths=valid_rois)
-        self._register_loaded_rois(loaded_rois, interactive=False)
+        added = self._register_loaded_rois(loaded_rois, interactive=False)
         mw._update_action_states()
+        return added
 
     @batch_render(lambda self: self.mw.vtk_panel)
     def trigger_load_roi(self) -> None:
@@ -730,7 +773,11 @@ class ImageLoaderManager:
         if not loaded_rois:
             return
 
-        self._register_loaded_rois(loaded_rois, interactive=True)
+        added = self._register_loaded_rois(loaded_rois, interactive=True)
+        if added and getattr(mw, "session_path", None):
+            mark_dirty = getattr(mw, "_mark_dirty", None)
+            if callable(mark_dirty):
+                mark_dirty()
 
         mw._update_bundle_info_display()
         mw._update_action_states()
@@ -748,6 +795,14 @@ class ImageLoaderManager:
 
         mw.roi_layers.clear()
         mw.roi_visibility.clear()
+        mw.roi_opacities.clear()
+        mw.current_drawing_roi = None
+        for name in ("sphere_params_per_roi", "rectangle_params_per_roi"):
+            getattr(mw.vtk_panel, name, {}).clear()
+        for name in ("unified_undo_stack", "unified_redo_stack"):
+            stack = getattr(mw, name, None)
+            if stack is not None:
+                stack[:] = [action for action in stack if "roi_name" not in action]
 
         mw.roi_states.clear()
         mw.roi_intersection_cache.clear()
@@ -763,6 +818,10 @@ class ImageLoaderManager:
             if notify:
                 mw.vtk_panel.update_status("All ROI layers and filters cleared.")
 
+        if notify:
+            mark_dirty = getattr(mw, "_mark_dirty", None)
+            if callable(mark_dirty):
+                mark_dirty()
         mw._update_data_panel_display()
         mw._update_bundle_info_display()
         mw._update_action_states()

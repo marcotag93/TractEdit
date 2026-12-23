@@ -176,7 +176,7 @@ def verify_texture_assets(layer, cancelled, progress):
 
 def prepare_saved_textures(
     path, configuration, assets, *, gl_maximum, budgets, cancelled=None, progress=None,
-    image_overrides=None, refresh=False, _obj_index=None,
+    image_overrides=None, refresh=False, _obj_index=None, verified_stamps=None,
 ) -> MeshTexturePreparation:
     """Restore frozen assets or explicitly update them without rebinding images."""
     from .. import mesh_texture as _mt
@@ -189,13 +189,16 @@ def prepare_saved_textures(
     from .io import source_stamp
 
     validate_texture_configuration(configuration)
+    verified_assets = {}
+    verified_roles = set()
     if image_overrides or refresh:
         configuration = deepcopy(configuration)
         assets = deepcopy(assets)
         counts = [0, 0, 0]
         for role in configuration["libraries"]:
             previous = assets[role]
-            current = _fingerprint(previous["path"], cancelled)
+            current = _fingerprint(previous["path"], cancelled, verified_assets)
+            verified_roles.add(role)
             if current == previous:
                 continue
             materials, declared = {}, set()
@@ -215,6 +218,7 @@ def prepare_saved_textures(
                 if material["diffuse_map"] is not None:
                     saved["diffuse_map"] = deepcopy(material["diffuse_map"])
             assets[role] = current
+        resolved_overrides = {}
         for name, replacement in (image_overrides or {}).items():
             if (
                 name not in configuration["materials"]
@@ -224,11 +228,17 @@ def prepare_saved_textures(
                     "texture_geometry",
                     "Choose a material with complete texture coordinates",
                 )
-            asset = resolve_texture_asset(
-                str(replacement), ".", replacement=replacement, cancelled=cancelled,
-            )
+            override_key = os.path.normcase(str(Path(replacement)))
+            asset = resolved_overrides.get(override_key)
+            if asset is None:
+                asset = resolve_texture_asset(
+                    str(replacement), ".", replacement=replacement,
+                    cancelled=cancelled, _verified=verified_assets,
+                )
+                resolved_overrides[override_key] = asset
             role = "mesh_image:" + str(uuid5(NAMESPACE_URL, repr(asset)))
             assets[role] = asset
+            verified_roles.add(role)
             material = configuration["materials"][name]
             material["image"] = role
             material["image_origin"] = "manual"
@@ -260,12 +270,28 @@ def prepare_saved_textures(
         before_stamp = source_stamp(resolved_path)
         source = _fingerprint(resolved_path, cancelled)
         layout, coverage = _read_obj_face_layout(resolved_path, budgets, cancelled)
-    verified_images = {}
+    checked_paths = {}
+    can_reuse_stamps = bool(verified_stamps) and not refresh and not image_overrides
     for role, expected in assets.items():
-        actual = _fingerprint(
-            expected["path"], cancelled,
-            verified_images if role.startswith("mesh_image:") else None,
-        )
+        if role in verified_roles:
+            continue
+        path_key = os.path.normcase(expected["path"])
+        actual = checked_paths.get(path_key)
+        if actual is None:
+            stamp_key = (expected["path"], expected["sha256"])
+            expected_stamp = verified_stamps.get(stamp_key) if can_reuse_stamps else None
+            if expected_stamp is not None:
+                try:
+                    current_stamp = source_stamp(expected["path"])
+                except OSError:
+                    current_stamp = None
+                if current_stamp == expected_stamp:
+                    verified_assets[stamp_key] = current_stamp
+                    checked_paths[path_key] = expected
+                    actual = expected
+            if actual is None:
+                actual = _fingerprint(expected["path"], cancelled, verified_assets)
+                checked_paths[path_key] = actual
         if refresh and role.startswith("mesh_image:"):
             assets[role] = actual
         elif actual != expected:
@@ -286,7 +312,7 @@ def prepare_saved_textures(
                 image_asset = resolve_texture_asset(
                     saved["diffuse_map"]["path"], Path(library["path"]).parent,
                     obj_directory=Path(path).parent, cancelled=cancelled,
-                    _verified=verified_images,
+                    _verified=verified_assets,
                 )
                 role = "mesh_image:" + str(uuid5(NAMESPACE_URL, repr(image_asset)))
                 assets[role] = image_asset
@@ -304,7 +330,7 @@ def prepare_saved_textures(
                         retained_bytes=costs["decoded_cpu_bytes"],
                         resident_bytes=costs["resident_estimate_bytes"],
                         cancelled=cancelled, progress=progress,
-                        _verified_stamp=verified_images.get(
+                        _verified_stamp=verified_assets.get(
                             (image_asset["path"], image_asset["sha256"])
                         ),
                     )
@@ -342,9 +368,19 @@ def prepare_saved_textures(
         resolved_path, source, before_stamp, cancelled,
         "OBJ changed during restore",
     )
+    seen_assets = set()
     for expected in assets.values():
-        if _fingerprint(expected["path"], cancelled) != expected:
-            raise MeshTextureError("asset_changed", "Saved texture asset changed during restore")
+        asset_key = (expected["path"], expected["sha256"])
+        if asset_key in seen_assets:
+            continue
+        seen_assets.add(asset_key)
+        _verify_obj_unchanged(
+            Path(expected["path"]),
+            expected,
+            verified_assets.get(asset_key),
+            cancelled,
+            "Saved texture asset changed during restore",
+        )
     result = {
         "source": source, "materials": materials, "images": images,
         "libraries": tuple(assets[role] for role in configuration["libraries"]),

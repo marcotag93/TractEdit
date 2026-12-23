@@ -4,10 +4,16 @@ import logging
 from threading import Event
 from typing import Any
 
-from PyQt6.QtCore import QEventLoop, QThread, QTimer, Qt
-from PyQt6.QtWidgets import QProgressDialog
+from PyQt6 import sip
+from PyQt6.QtCore import QEventLoop, QObject, QThread, QTimer, Qt
+from PyQt6.QtWidgets import QProgressDialog, QWidget
 
 logger = logging.getLogger(__name__)
+
+
+def is_qt_deleted(obj: Any) -> bool:
+    """Return True if *obj* is a PyQt QObject whose C++ instance was destroyed."""
+    return isinstance(obj, QObject) and sip.isdeleted(obj)
 
 
 class CancellableWorkerThread(QThread):
@@ -38,6 +44,7 @@ class CancellableWorkerThread(QThread):
 
 def create_progress_dialog(parent, title, *, factory=QProgressDialog):
     dialog = factory(title, "Cancel", 0, 0, parent)
+    dialog.setWindowTitle("TractEdit")
     dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
     dialog.setMinimumDuration(0)
     return dialog
@@ -52,6 +59,77 @@ def run_modal_worker(worker, dialog):
     if not worker.isFinished():
         loop.exec()
     worker.wait()
+
+
+class _CalculationWorker(CancellableWorkerThread):
+    def __init__(self, calculate):
+        super().__init__()
+        self.calculate = calculate
+        self.result = None
+        self.error = None
+
+    def run(self):
+        try:
+            self.result = self.calculate(self._cancelled.is_set)
+        except Exception as exc:
+            self.error = exc
+
+
+class _NonCancellableProgressDialog(QProgressDialog):
+    """Modal progress dialog that ignores Esc/close while its worker runs."""
+
+    def __init__(self, *args, worker=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._worker = worker
+
+    def reject(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._worker is not None and self._worker.isRunning():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+
+def run_bundle_calculation(window, title, worker_attr, calculate, *, cancellable=True):
+    """Run a synchronous caller's calculation while the modal GUI stays responsive."""
+    if not isinstance(window, QWidget):
+        return calculate(lambda: False)
+
+    worker = _CalculationWorker(calculate)
+    worker.trx_owner = getattr(window, "trx_file_reference", None)
+    bundle = window.tractogram_data
+    revision = getattr(window, "_tractogram_data_version", None)
+    factory = (
+        QProgressDialog if cancellable
+        else lambda *args: _NonCancellableProgressDialog(*args, worker=worker)
+    )
+    dialog = create_progress_dialog(window, title, factory=factory)
+    worker.progress_dialog = dialog
+    generation_attr = worker_attr + "_generation"
+    generation = register_background_worker(window, worker_attr, generation_attr, worker)
+    if cancellable:
+        dialog.canceled.connect(worker.cancel)
+    else:
+        dialog.setCancelButton(None)
+    try:
+        run_modal_worker(worker, dialog)
+        if (window.tractogram_data is not bundle
+                or getattr(window, "_tractogram_data_version", None) != revision
+                or not worker_is_current(
+                    window, worker_attr, generation_attr, worker, generation
+                )):
+            return None
+        if worker.error is not None:
+            raise worker.error
+        return worker.result
+    finally:
+        dialog.close()
+        release_background_worker(window, worker_attr, worker)
+        release_deferred_trx_owners(window)
 
 
 def register_background_worker(
@@ -92,6 +170,8 @@ def worker_is_current(
     worker: Any,
     generation: int,
 ) -> bool:
+    if is_qt_deleted(main_window) or is_qt_deleted(worker):
+        return False
     return (
         getattr(main_window, worker_attr, None) is worker
         and getattr(main_window, generation_attr, 0) == generation
@@ -104,6 +184,8 @@ def release_background_worker(
     worker_attr: str,
     worker: Any,
 ) -> None:
+    if is_qt_deleted(main_window):
+        return
     workers = getattr(main_window, "_background_workers", None)
     if workers is not None:
         try:
@@ -114,13 +196,15 @@ def release_background_worker(
         setattr(main_window, worker_attr, None)
     if hasattr(worker, "progress_dialog"):
         progress_dialog = worker.progress_dialog
-        if progress_dialog is not None:
+        if progress_dialog is not None and not is_qt_deleted(progress_dialog):
             try:
                 progress_dialog.deleteLater()
             except RuntimeError:
                 logger.debug("Worker progress dialog was already deleted.")
         worker.progress_dialog = None
 
+    if is_qt_deleted(main_window) or getattr(main_window, "_shutdown_requested", False):
+        return
     update_actions = getattr(main_window, "_update_action_states", None)
     if callable(update_actions):
         try:
@@ -136,6 +220,11 @@ def release_finished_worker(
     worker_attr: str,
     worker: Any,
 ) -> None:
+    if is_qt_deleted(main_window):
+        return
+    if is_qt_deleted(worker):
+        release_background_worker(main_window, worker_attr, worker)
+        return
     if worker.has_pending_result:
         return
     if worker.isRunning():
@@ -155,7 +244,7 @@ def release_deferred_trx_owners(main_window: Any) -> None:
         in_use = any(
             getattr(worker, "trx_owner", None) is owner
             and (
-                worker.isRunning()
+                (not is_qt_deleted(worker) and worker.isRunning())
                 or getattr(worker, "is_consuming_result", False)
                 or getattr(worker, "has_pending_result", False)
             )
@@ -187,13 +276,13 @@ def retire_trx_owner(main_window: Any, owner: Any) -> None:
     for worker in users:
         worker.cancel()
         progress_dialog = getattr(worker, "progress_dialog", None)
-        if progress_dialog is not None:
+        if progress_dialog is not None and not is_qt_deleted(progress_dialog):
             try:
                 progress_dialog.close()
             except RuntimeError:
                 logger.debug("Previous worker progress dialog is already closed.")
     if any(
-        worker.isRunning()
+        (not is_qt_deleted(worker) and worker.isRunning())
         or getattr(worker, "is_consuming_result", False)
         or getattr(worker, "has_pending_result", False)
         for worker in users

@@ -69,6 +69,14 @@ a = Analysis(
         'tractedit_pkg.logic.scalar_manager',
         'tractedit_pkg.logic.state_manager',
         'tractedit_pkg.ui',
+        'tractedit_pkg.ui.update_dialog',
+        'tractedit_pkg.updater',
+        'tractedit_pkg.updater.models',
+        'tractedit_pkg.updater.detect',
+        'tractedit_pkg.updater.assets',
+        'tractedit_pkg.updater.verify',
+        'tractedit_pkg.updater.staging',
+        'tractedit_pkg.updater.handoff',
         'tractedit_pkg.visualization',
         # PyQt6 modules
         'PyQt6.QtCore',
@@ -196,6 +204,11 @@ excluded_binaries = [
     # WebEngine is particularly large (~100-200MB)
     'QtWebEngine',
     'webengine',
+    # Windows 10/11 OS UCRT DLLs and GHA runner OpenSSL DLLs picked up via PATH
+    'api-ms-win-',
+    'ucrtbase.dll',
+    'libcrypto-3-x64.dll',
+    'libssl-3-x64.dll',
 ]
 
 def should_exclude(name):

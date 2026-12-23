@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import logging
 from itertools import chain
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QEvent, QSignalBlocker, Qt
-from PyQt6.QtWidgets import QLabel, QTreeWidgetItem
+from PyQt6.QtCore import QSignalBlocker, Qt
+from PyQt6.QtGui import QColor
+from PyQt6.QtWidgets import QColorDialog, QTreeWidgetItem
 
 from ...mesh.presentation import (
     ADVANCED_MESH_COMPONENTS,
@@ -23,37 +25,13 @@ from ...mesh.presentation import (
     MESH_NORMAL_LENGTH_RANGE,
     MESH_POINT_SIZE_RANGE,
 )
+from ...render_batch import defer_render
 from ...utils import signals_blocked
 
 if TYPE_CHECKING:
     from ...main_window import MainWindow
 
 logger = logging.getLogger(__name__)
-
-
-class _MeshTargetLabel(QLabel):
-    def __init__(self) -> None:
-        super().__init__()
-        self._full_text = ""
-
-    def setText(self, text: str) -> None:
-        self._full_text = text
-        self.setAccessibleName(text)
-        self._elide_text()
-
-    def _elide_text(self) -> None:
-        super().setText(self.fontMetrics().elidedText(
-            self._full_text, Qt.TextElideMode.ElideMiddle, self.contentsRect().width(),
-        ))
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._elide_text()
-
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.FontChange:
-            self._elide_text()
 
 
 class MeshInspectorMixin:
@@ -193,10 +171,102 @@ class MeshInspectorMixin:
             item.setToolTip(0, detail or text)
             if field == "texture":
                 self._sync_mesh_information(item)
+        cortical_meta = layer.get("cortical_metadata")
+        if isinstance(cortical_meta, dict) and cortical_meta:
+            self._append_cortical_information_items(
+                group, mesh_id, cortical_meta, metadata["source"]
+            )
+
+    @staticmethod
+    def _append_cortical_information_items(
+        group: QTreeWidgetItem,
+        mesh_id: str,
+        cortical_meta: dict,
+        source_kind: str,
+    ) -> None:
+        cortical_rows: list[tuple[str, str, str]] = []
+        if "hemisphere" in cortical_meta:
+            val = cortical_meta["hemisphere"]
+            cortical_rows.append((
+                "hemisphere",
+                f"Hemisphere: {val}",
+                f"Embedded header AnatomicalStructurePrimary: {val}",
+            ))
+        if "surface_layer" in cortical_meta:
+            val = cortical_meta["surface_layer"]
+            cortical_rows.append((
+                "surface_layer",
+                f"Surface layer: {val}",
+                f"Embedded header AnatomicalStructureSecondary: {val}",
+            ))
+        if "geometric_type" in cortical_meta:
+            val = cortical_meta["geometric_type"]
+            cortical_rows.append((
+                "geometric_type",
+                f"Geometric type: {val}",
+                f"Embedded header GeometricType: {val}",
+            ))
+        if "c_ras" in cortical_meta:
+            cr, ca, cs = cortical_meta["c_ras"]
+            cortical_rows.append((
+                "c_ras",
+                f"c_ras (mm): [{cr:.3f}, {ca:.3f}, {cs:.3f}]",
+                "Embedded volume centre offset c_ras (mm):\n"
+                f"[{cr:.17g}, {ca:.17g}, {cs:.17g}]",
+            ))
+        if "source_volume" in cortical_meta:
+            raw_vol = str(cortical_meta["source_volume"])
+            short_vol = PurePosixPath(raw_vol.replace("\\", "/")).name or raw_vol
+            is_volume = (
+                source_kind == "freesurfer_surface"
+                or short_vol.lower().endswith((".mgz", ".mgh", ".nii", ".nii.gz"))
+            )
+            label = "Source volume" if is_volume else "Source reference"
+            detail = f"{label}: {raw_vol}"
+            dims = cortical_meta.get("volume_dims")
+            vox = cortical_meta.get("voxel_size")
+            if dims and vox:
+                detail += (
+                    f"\nVolume grid: {dims[0]}×{dims[1]}×{dims[2]} "
+                    f"({vox[0]:.2f}×{vox[1]:.2f}×{vox[2]:.2f} mm)"
+                )
+            cortical_rows.append(("source_volume", f"{label}: {short_vol}", detail))
+        if "auxiliary_transform" in cortical_meta:
+            aux = cortical_meta["auxiliary_transform"]
+            xform_label = aux.get("xformspace_label", "template transform")
+            text = (
+                "Transform note: auxiliary talairach.xfm present (not applied)"
+                if aux.get("xformspace") == 3
+                else f"Transform note: auxiliary {xform_label} present (not applied)"
+            )
+            matrix = aux.get("matrix")
+            mat_text = ""
+            if isinstance(matrix, (tuple, list)) and len(matrix) == 16:
+                rows_str = "\n".join(
+                    "  ".join(f"{value:.6g}" for value in matrix[i:i + 4])
+                    for i in range(0, 16, 4)
+                )
+                mat_text = f"\n\nUnapplied matrix:\n{rows_str}"
+            detail = (
+                f"Auxiliary {xform_label} transform is declared in the GIFTI header, "
+                "but vertices are kept in native scanner-RAS millimetres and this "
+                f"transform was not applied.{mat_text}"
+            )
+            cortical_rows.append(("auxiliary_transform", text, detail))
+        for field, text, detail in cortical_rows:
+            item = QTreeWidgetItem(group, [text])
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+            # Omit "component" to keep session mesh_tree schema unchanged.
+            item.setData(0, Qt.ItemDataRole.UserRole, {
+                "type": "mesh_information",
+                "id": mesh_id,
+                "cortical_field": field,
+            })
+            item.setToolTip(0, detail or text)
 
     def _sync_mesh_information(self, item: QTreeWidgetItem) -> None:
         data = item.data(0, Qt.ItemDataRole.UserRole)
-        if data["component"] != "information_texture":
+        if data.get("component") != "information_texture":
             return
         key = data["id"]
         layer = self.mw.mesh_layers.get(key)
@@ -300,7 +370,7 @@ class MeshInspectorMixin:
         items = self.mesh_inspector.selectedItems()
         if not items and self.mesh_inspector.currentItem() is None:
             items = self.mw.data_tree_widget.selectedItems()
-        data = items[0].data(0, Qt.ItemDataRole.UserRole) if items else None
+        data = items[0].data(0, Qt.ItemDataRole.UserRole) if len(items) == 1 else None
         if (
             isinstance(data, dict)
             and data.get("type") in ("mesh", "mesh_component")
@@ -390,6 +460,8 @@ class MeshInspectorMixin:
                 component == "surface" and self.mesh_properties.isEnabled()
             )
             if component == "surface":
+                self.mw.opacity_slider.setProperty("opacityTarget", "Surface")
+                self.mw.opacity_slider.setToolTip(label)
                 self.mw.opacity_slider.setValue(round(layer["opacity"] * 100))
 
     def _on_mesh_size_changed(self, value: float) -> None:
@@ -418,71 +490,156 @@ class MeshInspectorMixin:
             finally:
                 self.update_mesh_properties()
 
-    def _selected_polyline(self):
+    def _selected_polylines(self):
         manager = self.mw.mesh_polyline_manager
         if manager.active:
-            return manager.mw.mesh_polyline_mesh_id, None, manager._draft_style
+            return ((manager.mw.mesh_polyline_mesh_id, None, manager._draft_style),)
         items = self.mw.data_tree_widget.selectedItems()
-        data = items[0].data(0, Qt.ItemDataRole.UserRole) if items else None
-        if isinstance(data, dict) and data.get("type") in (
-            "mesh_polyline",
-            "mesh_polygon",
-            "standalone_polyline",
-        ):
-            mesh_id = (
-                data["id"]
-                if data["type"] in ("mesh_polyline", "mesh_polygon")
-                else None
-            )
-            identity = data["component"]
-            record = manager._record(mesh_id, identity)
-            if record is not None:
-                return mesh_id, identity, record
-        return None
+        if not items:
+            return None
+        targets = []
+        seen: set[tuple[str | None, str]] = set()
+        for item in items:
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(data, dict):
+                return None
+            itype = data.get("type")
+            if itype in ("mesh_polyline", "mesh_polygon", "standalone_polyline"):
+                mesh_id = None if itype == "standalone_polyline" else data["id"]
+                identity = data["component"]
+                record = manager._record(mesh_id, identity)
+                if record is None:
+                    return None
+                key = (mesh_id, identity)
+                if key not in seen:
+                    seen.add(key)
+                    targets.append((mesh_id, identity, record))
+            elif itype in ("mesh_polylines", "standalone_polylines", "mesh_polygons"):
+                mesh_id = None if itype == "standalone_polylines" else data["id"]
+                if mesh_id is not None and mesh_id not in self.mw.mesh_layers:
+                    return None
+                is_polygon = itype == "mesh_polygons"
+                for record in manager.container(mesh_id):
+                    if (
+                        itype != "standalone_polylines"
+                        and ("region" in record) != is_polygon
+                    ):
+                        continue
+                    key = (mesh_id, record["id"])
+                    if key not in seen:
+                        seen.add(key)
+                        targets.append((mesh_id, record["id"], record))
+            else:
+                return None
+        return tuple(targets) if targets else None
 
     def _change_polyline_color(self) -> None:
-        target = self._selected_polyline()
-        if target is not None and target[1] is not None:
-            self.mw.mesh_polyline_manager.change_color(target[0], target[1])
+        targets = self._selected_polylines()
+        if not targets:
+            return
+        saved = [
+            (mesh_id, identity, record)
+            for mesh_id, identity, record in targets
+            if identity is not None
+        ]
+        if not saved:
+            return
+        manager = self.mw.mesh_polyline_manager
+        if len(saved) == 1:
+            manager.change_color(saved[0][0], saved[0][1])
+            return
+        if not self.mw.mesh_manager._can_mutate():
+            return
+        all_polygons = all("region" in record for _, _, record in saved)
+        title = "Surface Polygons Color" if all_polygons else "Polylines Color"
+        color = QColorDialog.getColor(
+            QColor.fromRgbF(*saved[0][2]["color"]),
+            self.mw,
+            title,
+        )
+        if not color.isValid() or not self.mw.mesh_manager._can_mutate():
+            return
+        if any(
+            manager._record(mesh_id, identity) is not record
+            for mesh_id, identity, record in saved
+        ):
+            self.update_polyline_properties()
+            return
+        rgb = (color.redF(), color.greenF(), color.blueF())
+        with defer_render(self.mw.vtk_panel):
+            for mesh_id, identity, _ in saved:
+                manager.set_color(
+                    mesh_id, identity, rgb, refresh_tree=False, refresh_highlights=False
+                )
+            hover = getattr(self.mw, "scene_hover_controller", None)
+            if hover is not None:
+                hover.refresh_highlights(render=False)
+        self.mw._update_data_panel_display()
 
     def update_polyline_properties(self) -> None:
-        target = self._selected_polyline()
+        targets = self._selected_polylines()
         previous = self._polyline_target
         changed = (
             previous is None
-            or target is None
-            or previous[:2] != target[:2]
-            or previous[2] is not target[2]
+            or targets is None
+            or len(previous) != len(targets)
+            or any(
+                prev[:2] != curr[:2] or prev[2] is not curr[2]
+                for prev, curr in zip(previous, targets)
+            )
         )
         if changed:
             for signal, callback in self._polyline_callbacks:
                 signal.disconnect(callback)
             self._polyline_callbacks.clear()
-            self._polyline_target = target
-        self.polyline_properties.setVisible(target is not None)
+            self._polyline_target = targets
+        self.polyline_properties.setVisible(targets is not None)
         self.polyline_properties.setEnabled(
-            target is not None and self.mw.mesh_manager._can_mutate()
+            targets is not None and self.mw.mesh_manager._can_mutate()
         )
-        if target is None:
+        if targets is None:
             return
         self.mesh_properties.hide()
         self.mw.opacity_slider.setEnabled(False)
-        mesh_id, identity, record = target
-        owner = self.mw.mesh_layers.get(mesh_id)
-        association = owner["display_name"] if owner is not None else "Standalone"
-        polygon_editor = self.mw.mesh_polyline_manager._polygon
-        is_polygon_draft = (
-            identity is None
-            and polygon_editor is not None
-            and polygon_editor.layer is not None
+        if len(targets) == 1:
+            mesh_id, identity, record = targets[0]
+            owner = self.mw.mesh_layers.get(mesh_id)
+            polygon_editor = self.mw.mesh_polyline_manager._polygon
+            is_polygon_draft = (
+                identity is None
+                and polygon_editor is not None
+                and polygon_editor.layer is not None
+            )
+            name = (
+                "Surface polygon draft" if is_polygon_draft
+                else "Polyline draft" if identity is None
+                else record["name"]
+            )
+            label = f"{name} ({owner['display_name']})" if owner is not None else name
+        else:
+            all_polygons = all("region" in rec for _, _, rec in targets)
+            any_polygons = any("region" in rec for _, _, rec in targets)
+            noun = (
+                "surface polygons" if all_polygons
+                else ("annotations" if any_polygons else "polylines")
+            )
+            mesh_ids = {mesh_id for mesh_id, _, _ in targets}
+            owner = (
+                self.mw.mesh_layers.get(next(iter(mesh_ids)))
+                if len(mesh_ids) == 1
+                else None
+            )
+            if owner is not None:
+                label = f"{len(targets)} {noun} ({owner['display_name']})"
+            elif len(mesh_ids) == 1:
+                label = f"{len(targets)} {noun}"
+            else:
+                label = f"{len(targets)} {noun} selected"
+        first_record = targets[0][2]
+        self.polyline_target_label.setText(label)
+        self.polyline_color.setVisible(
+            all(identity is not None for _, identity, _ in targets)
         )
-        name = (
-            "Surface polygon draft" if is_polygon_draft
-            else "Polyline draft" if identity is None
-            else record["name"]
-        )
-        self.polyline_target_label.setText(f"{name} ({association})")
-        self.polyline_color.setVisible(identity is not None)
         with signals_blocked(
             self.polyline_width_slider,
             self.polyline_width_spinbox,
@@ -490,11 +647,13 @@ class MeshInspectorMixin:
             self.polyline_size_spinbox,
             self.polyline_show_points,
         ):
-            self.polyline_width_slider.setValue(round(record["line_width"] * 10))
-            self.polyline_width_spinbox.setValue(record["line_width"])
-            self.polyline_size_slider.setValue(round(record["point_size"] * 10))
-            self.polyline_size_spinbox.setValue(record["point_size"])
-            self.polyline_show_points.setChecked(record["show_points"])
+            self.polyline_width_slider.setValue(round(first_record["line_width"] * 10))
+            self.polyline_width_spinbox.setValue(first_record["line_width"])
+            self.polyline_size_slider.setValue(round(first_record["point_size"] * 10))
+            self.polyline_size_spinbox.setValue(first_record["point_size"])
+            self.polyline_show_points.setChecked(
+                all(rec["show_points"] for _, _, rec in targets)
+            )
         if changed:
 
             def connect(signal, callback):
@@ -506,39 +665,53 @@ class MeshInspectorMixin:
                 spinbox = getattr(self, f"polyline_{field}_spinbox")
                 connect(
                     slider.valueChanged,
-                    lambda value, name=name, target=target: self._set_polyline_style(
-                        target, **{name: value / 10}
+                    lambda value, name=name, targets=targets: self._set_polyline_style(
+                        targets, **{name: value / 10}
                     ),
                 )
                 connect(
                     spinbox.valueChanged,
-                    lambda value, name=name, target=target: self._set_polyline_style(
-                        target, **{name: value}, final=True
+                    lambda value, name=name, targets=targets: self._set_polyline_style(
+                        targets, **{name: value}, final=True
                     ),
                 )
                 connect(
                     slider.sliderReleased,
-                    lambda target=target: self._set_polyline_style(target, final=True),
+                    lambda targets=targets: self._set_polyline_style(targets, final=True),
                 )
             connect(
                 self.polyline_show_points.toggled,
-                lambda value, target=target: self._set_polyline_style(
-                    target, show_points=value, final=True
+                lambda value, targets=targets: self._set_polyline_style(
+                    targets, show_points=value, final=True
                 ),
             )
 
-    def _set_polyline_style(self, target, **style) -> None:
-        if target is not self._polyline_target:
+    def _set_polyline_style(self, targets, **style) -> None:
+        if targets is not self._polyline_target:
             return
         manager = self.mw.mesh_polyline_manager
-        mesh_id, identity, record = target
-        current = (
-            manager._draft_style
-            if identity is None and manager.active
-            else manager._record(mesh_id, identity)
-        )
-        if current is not record:
-            self.update_polyline_properties()
-            return
-        manager.set_style(mesh_id, identity, **style)
+        valid = []
+        for mesh_id, identity, record in targets:
+            current = (
+                manager._draft_style
+                if identity is None and manager.active
+                else manager._record(mesh_id, identity)
+            )
+            if current is not record:
+                self.update_polyline_properties()
+                return
+            valid.append((mesh_id, identity))
+        final = bool(style.pop("final", False))
+        if len(valid) == 1:
+            manager.set_style(valid[0][0], valid[0][1], **style, final=final)
+        else:
+            for mesh_id, identity in valid:
+                manager.set_style(
+                    mesh_id, identity, **style, final=False, refresh_highlights=False
+                )
+            hover = getattr(self.mw, "scene_hover_controller", None)
+            if hover is not None:
+                hover.refresh_highlights(render=False)
+            if final:
+                manager.flush_style_render()
         self.update_polyline_properties()

@@ -219,11 +219,23 @@ def accumulate_mdf_totals_range(
         return totals
 
     workers = _worker_count(count, n_workers, _MIN_PARALLEL_MDF_ROWS)
-    chunk_size = max(1, (count + workers - 1) // workers)
-    ranges = [
-        (start, min(start + chunk_size, end_offset))
-        for start in range(start_offset, end_offset, chunk_size)
-    ]
+    # k rows starting at start_offset contain k * (2 * width - k - 1) / 2 pairs.
+    width = len(resampled) - start_offset
+    twice_pairs = count * (2 * width - count - 1)
+    boundaries = [0]
+    for part in range(1, workers):
+        lo = boundaries[-1] + 1
+        hi = count - (workers - part)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if mid * (2 * width - mid - 1) * workers < twice_pairs * part:
+                lo = mid + 1
+            else:
+                hi = mid
+        boundaries.append(lo)
+    boundaries.append(count)
+    ranges = [(start_offset + a, start_offset + b)
+              for a, b in zip(boundaries, boundaries[1:])]
     partial_totals = np.zeros((len(ranges), resampled.shape[0]), dtype=np.float64)
 
     if len(ranges) == 1:

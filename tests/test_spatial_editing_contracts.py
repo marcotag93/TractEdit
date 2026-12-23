@@ -208,6 +208,24 @@ def test_oriented_box_returns_original_visible_ids(visible, expected):
     assert result == expected
 
 
+@pytest.mark.parametrize("mode", ["select", "include", "exclude", "none"])
+def test_single_point_freehand_edit_invalidates_intersections(mode):
+    manager = Mock()
+    window = SimpleNamespace(
+        roi_states={"roi": {mode: True}}, roi_intersection_cache={"roi": {7}},
+        roi_manager=manager,
+    )
+    panel = SimpleNamespace(main_window=window, drawing_preview_points=[np.zeros(3)])
+    DrawingManager(panel)._update_intersection_on_finish("roi", False, False, "axial")
+    assert "roi" not in window.roi_intersection_cache
+    if mode == "none":
+        manager.compute_roi_intersection.assert_not_called()
+    else:
+        manager.compute_roi_intersection.assert_called_once_with("roi")
+        manager.update_roi_visual_selection.assert_called_once_with()
+        manager.apply_logic_filters.assert_called_once_with()
+
+
 def test_analytic_sphere_tangency_keeps_open_boundary_contract():
     points = np.array([[-2.0, 1.0, 0.0], [2.0, 1.0, 0.0]])
     result = batch_check_sphere_intersection(

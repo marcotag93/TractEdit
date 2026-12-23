@@ -1,9 +1,12 @@
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..data_contracts import AnatomicalImageLoadResult
 
 import os
+import struct
+import zlib
 import numpy as np
 import nibabel as nib
 import logging
@@ -25,125 +28,37 @@ logger = logging.getLogger(__name__)
 
 MAX_VOXELS = 512**3  # ~134M voxels - target max for display
 
-# LRU cache size for memory-mapped slices (number of slices to cache)
-MMAP_SLICE_CACHE_SIZE = 64
 
+@dataclass(frozen=True, slots=True)
+class AnatomicalImageMetadata:
+    """Lightweight anatomical metadata without retaining a NIfTI proxy or cache."""
 
-class MemoryMappedImage:
-    """
-    Memory-mapped NIfTI image wrapper for efficient on-demand slice extraction.
+    shape: Tuple[int, int, int]
+    source_shape: Tuple[int, ...]
+    volume_index: int = 0
+    rgb: bool = False
 
-    Uses nibabel's memory-mapping to avoid loading the entire volume into RAM.
-    Provides cached full-resolution slices for 2D panel display.
-    Data is kept in canonical RAS+ orientation (from as_closest_canonical).
-    """
+    @classmethod
+    def from_nifti(
+        cls,
+        img: nib.spatialimages.SpatialImage,
+        *,
+        source_shape: Optional[Tuple[int, ...]] = None,
+        volume_index: int = 0,
+        rgb: bool = False,
+    ) -> "AnatomicalImageMetadata":
+        return cls(
+            shape=tuple(int(dim) for dim in img.shape[:3]),
+            source_shape=tuple(
+                int(dim)
+                for dim in (source_shape if source_shape is not None else img.shape)
+            ),
+            volume_index=volume_index,
+            rgb=rgb,
+        )
 
-    def __init__(self, img: nib.Nifti1Image, *, source_shape=None, volume_index=0, rgb=False):
-        """
-        Initialize memory-mapped image wrapper.
-
-        Args:
-            img: NiBabel image object (will be accessed via memory-mapping).
-        """
-        self._img = img
-        self._affine = img.affine.copy()
-        self._shape = img.shape[:3]
-        self.source_shape = tuple(source_shape if source_shape is not None else img.shape)
-        self.volume_index = volume_index
-        self.rgb = rgb
-
-        # Create cached slice getter
-        self._get_slice_cached = self._create_cached_slice_getter()
-
-    @property
-    def shape(self) -> Tuple[int, int, int]:
-        """Return the 3D shape of the image."""
-        return self._shape
-
-    @property
-    def affine(self) -> np.ndarray:
-        """Return the affine matrix."""
-        return self._affine
-
-    def _create_cached_slice_getter(self):
-        """Create an LRU-cached slice getter function."""
-        from functools import lru_cache
-
-        @lru_cache(maxsize=MMAP_SLICE_CACHE_SIZE)
-        def get_slice_cached(axis: str, index: int) -> np.ndarray:
-            """
-            Extract a single slice from the memory-mapped image.
-
-            Args:
-                axis: 'x' (sagittal), 'y' (coronal), or 'z' (axial).
-                index: Slice index along the specified axis.
-
-            Returns:
-                2D numpy array (float32) of the slice data.
-            """
-            # Use dataobj for memory-mapped access (no full load)
-            dataobj = self._img.dataobj
-
-            if axis == "x":
-                # Sagittal slice
-                slice_data = np.asarray(dataobj[index, :, :])
-            elif axis == "y":
-                # Coronal slice
-                slice_data = np.asarray(dataobj[:, index, :])
-            elif axis == "z":
-                # Axial slice
-                slice_data = np.asarray(dataobj[:, :, index])
-            else:
-                raise ValueError(f"Invalid axis: {axis}. Use 'x', 'y', or 'z'.")
-
-            # Ensure contiguous float32 for VTK
-            return np.ascontiguousarray(slice_data, dtype=np.float32)
-
-        return get_slice_cached
-
-    def get_slice(self, axis: str, index: int) -> np.ndarray:
-        """
-        Get a cached full-resolution slice.
-
-        Args:
-            axis: 'x' (sagittal), 'y' (coronal), or 'z' (axial).
-            index: Slice index along the specified axis.
-
-        Returns:
-            2D numpy array (float32) of the slice data.
-        """
-        # Clamp index to valid range
-        axis_map = {"x": 0, "y": 1, "z": 2}
-        max_idx = self._shape[axis_map[axis]] - 1
-        index = max(0, min(index, max_idx))
-        return self._get_slice_cached(axis, index)
-
-    def get_value_range(self) -> Tuple[float, float]:
-        """
-        Get the min/max value range by sampling the image.
-
-        Uses a sampling approach to avoid loading the full volume.
-        """
-        # Sample slices at 25%, 50%, 75% through each axis
-        samples = []
-        for axis in ["x", "y", "z"]:
-            axis_map = {"x": 0, "y": 1, "z": 2}
-            size = self._shape[axis_map[axis]]
-            for pct in [0.25, 0.5, 0.75]:
-                idx = int(size * pct)
-                slice_data = self.get_slice(axis, idx)
-                samples.append(slice_data)
-
-        all_samples = np.concatenate([s.ravel() for s in samples])
-        finite_samples = all_samples[np.isfinite(all_samples)]
-
-        if finite_samples.size > 0:
-            return float(np.min(finite_samples)), float(np.max(finite_samples))
-        return 0.0, 1.0
-
-    def clear_cache(self):
-        """Clear the slice cache."""
-        self._get_slice_cached.cache_clear()
+    def clear_cache(self) -> None:
+        """No-op kept for resource-retirement compatibility."""
 
 
 def _canonicalize_image(
@@ -257,6 +172,13 @@ class AnatomicalImageLoaderThread(CancellableWorkerThread):
         self.volume_index = volume_index
         self.rgb = rgb
         self._result: Optional["AnatomicalImageLoadResult"] = None
+        self._seed_association = True
+        self._source_association: Optional[Tuple[dict, str]] = None
+
+    def take_source_association(self) -> Optional[Tuple[dict, str]]:
+        """Transfer a verified source association to the GUI consumer."""
+        association, self._source_association = self._source_association, None
+        return association
 
     def take_result(
         self,
@@ -271,6 +193,7 @@ class AnatomicalImageLoaderThread(CancellableWorkerThread):
     def discard_result(self, result: "AnatomicalImageLoadResult") -> None:
         """Release an image result rejected by its GUI consumer."""
         self.complete_result()
+        self._source_association = None
         owned_result = self.take_result(result)
         if owned_result is not None:
             mmap_image = owned_result.get("mmap_image")
@@ -283,6 +206,7 @@ class AnatomicalImageLoaderThread(CancellableWorkerThread):
     def discard_pending_result(self) -> None:
         """Release an emitted image result that was never consumed."""
         self.complete_result()
+        self._source_association = None
         if self._result is not None:
             mmap_image = self._result.get("mmap_image")
             if mmap_image is not None:
@@ -297,6 +221,14 @@ class AnatomicalImageLoaderThread(CancellableWorkerThread):
         published = False
         try:
             self.progress.emit(10, "Loading NIfTI header...")
+            before_stamp = None
+            if self._seed_association:
+                from ..session.io import source_stamp
+
+                try:
+                    before_stamp = source_stamp(self.input_path)
+                except OSError:
+                    before_stamp = None
 
             # Load the NIfTI file (lazy - data not loaded yet)
             img = nib.load(self.input_path)
@@ -341,12 +273,15 @@ class AnatomicalImageLoaderThread(CancellableWorkerThread):
                 provenance=f"anatomical:{self.input_path}",
             )
 
-            self.progress.emit(85, "Creating memory-mapped accessor...")
+            self.progress.emit(85, "Preparing image metadata...")
 
-            # Create memory-mapped image for full-resolution 2D slicing
-            mmap_image = MemoryMappedImage(
-                img, source_shape=source_shape, volume_index=self.volume_index, rgb=self.rgb
+            mmap_image = AnatomicalImageMetadata.from_nifti(
+                img,
+                source_shape=source_shape,
+                volume_index=self.volume_index,
+                rgb=self.rgb,
             )
+            del img
             if self.is_cancelled:
                 return
 
@@ -359,6 +294,42 @@ class AnatomicalImageLoaderThread(CancellableWorkerThread):
                 allow_rgb=self.rgb,
             )
 
+            intensity_ranges = None
+            if not (image_data.ndim == 4 and image_data.shape[-1] == 3):
+                from ..image_volume import compute_scalar_intensity_ranges
+
+                intensity_ranges = compute_scalar_intensity_ranges(image_data)
+            if self.is_cancelled:
+                return
+
+            result = {
+                "data": image_data,
+                "affine": image_affine,
+                "path": self.input_path,
+                "was_downsampled": was_downsampled,
+                "mmap_image": mmap_image,
+                "reference_grid": reference_grid,
+                "intensity_ranges": intensity_ranges,
+            }
+            if self._seed_association and before_stamp is not None:
+                from ..session.io import SessionCancelled
+                from ..session.state import (
+                    build_source_association,
+                    source_values_from_payload,
+                )
+
+                try:
+                    self._source_association = build_source_association(
+                        self.input_path,
+                        source_values_from_payload("anatomy", result),
+                        before_stamp=before_stamp,
+                        cancelled=self._cancelled.is_set,
+                    )
+                except SessionCancelled:
+                    return
+                except Exception:
+                    self._source_association = None
+
             status_msg = "Done"
             if was_downsampled:
                 status_msg = f"Done (downsampled to {image_data.shape[0]}×{image_data.shape[1]}×{image_data.shape[2]})"
@@ -366,14 +337,7 @@ class AnatomicalImageLoaderThread(CancellableWorkerThread):
             self.progress.emit(100, status_msg)
             if self.is_cancelled:
                 return
-            self._result = {
-                "data": image_data,
-                "affine": image_affine,
-                "path": self.input_path,
-                "was_downsampled": was_downsampled,
-                "mmap_image": mmap_image,
-                "reference_grid": reference_grid,
-            }
+            self._result = result
             self._result_pending = True
             self.finished.emit(self._result)
             published = True
@@ -384,7 +348,8 @@ class AnatomicalImageLoaderThread(CancellableWorkerThread):
         except nib.filebasedimages.ImageFileError as e:
             self._result_pending = True
             self.error.emit(f"Invalid NIfTI file: {e}")
-        except (OSError, ValueError, MemoryError) as e:
+        except (OSError, ValueError, MemoryError, EOFError, struct.error, zlib.error,
+                nib.spatialimages.HeaderDataError) as e:
             self._result_pending = True
             self.error.emit(f"Error loading image: {type(e).__name__}: {e}")
         finally:
@@ -512,7 +477,8 @@ def load_roi_images(
             loaded_rois.append(_LoadedROI(image_data, img, input_path))
             status_updater(f"Successfully loaded ROI: {os.path.basename(input_path)}")
 
-        except (OSError, ValueError, MemoryError) as e:
+        except (OSError, ValueError, MemoryError, EOFError, struct.error, zlib.error,
+                nib.filebasedimages.ImageFileError, nib.spatialimages.HeaderDataError) as e:
             error_msg = f"Error loading {os.path.basename(input_path)}:\n{type(e).__name__}: {e}"
             logger.error(error_msg)
             file_io.QMessageBox.warning(main_window, "Load Error", error_msg)

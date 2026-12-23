@@ -5,7 +5,7 @@ import logging
 import os
 from typing import TYPE_CHECKING, Literal, Unpack
 
-from PyQt6.QtCore import QObject, QThread, Qt, pyqtSlot
+from PyQt6.QtCore import QItemSelectionModel, QObject, QThread, Qt, pyqtSlot
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QDialog
 
@@ -60,6 +60,7 @@ class MeshManager(QObject):
             MeshLayer, int, dict[tuple[str, str], str], bool, dict[str, str]
         ] | None = None
         self._pending_overlays: dict[tuple[str, str], tuple[MeshLayer, object]] = {}
+        self._loading_selected: bool = False
         self._textures = MeshTextureController(self)
         self._overlays = MeshOverlayController(self)
 
@@ -131,6 +132,22 @@ class MeshManager(QObject):
 
     def _show_texture_progress(self, worker) -> None:
         return self._textures._show_texture_progress(worker)
+
+    def reload_selected_textures(self, mesh_ids):
+        layers = iter([self.mw.mesh_layers[key] for key in mesh_ids])
+
+        def reload_next():
+            if not self._can_mutate() or self.texture_busy:
+                return
+            layer = next(layers, None)
+            if layer is None or self.mw.mesh_layers.get(layer["id"]) is not layer:
+                return
+            self.request_texture(layer["id"], True, retry=True)
+            worker = self.mw._mesh_texture_thread
+            if worker is not None and worker.layer is layer:
+                worker.after_reload = reload_next
+
+        reload_next()
 
     @property
     def texture_busy(self) -> bool:
@@ -257,22 +274,26 @@ class MeshManager(QObject):
             destination = f"{destination} [{parent_id}]"
         paths, _ = choose_input(
             mesh_manager.QFileDialog.getOpenFileNames,
-            self.mw, f"Load Mesh (destination: {destination})", "", "Meshes (*.ply *.vtp *.obj)"
+            self.mw, f"Load Mesh (destination: {destination})", "", "Meshes (*.ply *.vtp *.obj *.pial *.white *.surf.gii)"
         )
         self._load_selected(iter(paths), parent_id)
 
     def _load_selected(self, paths, parent_id) -> None:
-        for path in paths:
-            try:
-                if not self._load_selected_path(path, parent_id):
+        self._loading_selected = True
+        try:
+            for path in paths:
+                try:
+                    if not self._load_selected_path(path, parent_id):
+                        return
+                except ValueError as error:
+                    self._report_error(str(error))
                     return
-            except ValueError as error:
-                self._report_error(str(error))
-                return
-            worker = self.mw._mesh_loader_thread
-            if worker is not None:
-                worker.remaining_paths = paths
-                return
+                worker = self.mw._mesh_loader_thread
+                if worker is not None:
+                    worker.remaining_paths = paths
+                    return
+        finally:
+            self._loading_selected = False
 
     def _load_selected_path(self, path, parent_id) -> bool:
         if not self._can_mutate() or self.mw._mesh_loader_thread is not None:
@@ -327,6 +348,7 @@ class MeshManager(QObject):
         worker.choice = choice
         worker.parent_id = parent_id
         dialog = mesh_manager.QProgressDialog("Loading mesh...", "Cancel", 0, 100, mw)
+        dialog.setWindowTitle("TractEdit")
         dialog.setWindowModality(Qt.WindowModality.NonModal)
         dialog.setMinimumDuration(0)
         dialog.setAutoClose(False)
@@ -489,7 +511,7 @@ class MeshManager(QObject):
             self._refresh_tree()
             item = find_item()
         if item is not None:
-            tree.setCurrentItem(item)
+            tree.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.ClearAndSelect)
             parent = item.parent()
             while parent is not None:
                 parent.setExpanded(True)
@@ -540,20 +562,34 @@ class MeshManager(QObject):
             cache = getattr(mw, "_session_source_associations", None)
             if cache is not None:
                 cache[f"mesh:{layer['id']}"] = source_association
+        mesh_path = result.get("path")
+        if mesh_path and os.path.isfile(mesh_path):
+            add_recent = getattr(mw, "_add_recent_file", None)
+            if callable(add_recent):
+                add_recent(mesh_path)
+        if getattr(mw, "session_path", None):
+            mark_dirty = getattr(mw, "_mark_dirty", None)
+            if callable(mark_dirty):
+                mark_dirty()
         self._update_actions()
         return layer["id"]
 
     def set_parent(self, mesh_id: str, parent_id: str | None) -> None:
         """Move an organizational branch without touching its scene resources."""
+        self.set_parents([mesh_id], parent_id)
+
+    def set_parents(self, mesh_ids, parent_id):
         if not self._can_mutate():
             return
         mw = self.mw
-        validate_mesh_parent(mw.mesh_layers, mesh_id, parent_id)
-        layer = mw.mesh_layers[mesh_id]
-        previous = layer.get("parent_id")
-        if previous == parent_id:
+        previous = {}
+        for key in mesh_ids:
+            validate_mesh_parent(mw.mesh_layers, key, parent_id)
+            layer = mw.mesh_layers[key]
+            if layer.get("parent_id") != parent_id:
+                previous[key] = ("parent_id" in layer, layer.get("parent_id"))
+        if not previous:
             return
-        had_parent = "parent_id" in layer
         tree = mw.data_tree_widget
         current = tree.currentItem()
         expansion = {
@@ -564,14 +600,16 @@ class MeshManager(QObject):
         scroll = (tree.verticalScrollBar().value(), tree.horizontalScrollBar().value())
 
         def rollback():
-            if had_parent:
-                layer["parent_id"] = previous
-            else:
-                layer.pop("parent_id", None)
+            for key, (had_parent, original) in previous.items():
+                if had_parent:
+                    mw.mesh_layers[key]["parent_id"] = original
+                else:
+                    mw.mesh_layers[key].pop("parent_id", None)
 
         try:
             with ui_tree_transaction(mw, rollback=rollback):
-                layer["parent_id"] = parent_id
+                for key in previous:
+                    mw.mesh_layers[key]["parent_id"] = parent_id
                 self._refresh_tree()
                 with signals_blocked(tree):
                     for item in _tree_items(tree):
@@ -589,6 +627,9 @@ class MeshManager(QObject):
             tree.doItemsLayout()
             tree.verticalScrollBar().setValue(scroll[0])
             tree.horizontalScrollBar().setValue(scroll[1])
+        mark_dirty = getattr(mw, "_mark_dirty", None)
+        if callable(mark_dirty):
+            mark_dirty()
         self._update_actions()
 
     def cancel_load(self) -> None:
@@ -598,16 +639,32 @@ class MeshManager(QObject):
             worker.cancel()
             self._close_progress(worker)
 
+    def _mark_dirty_after_removal(self) -> None:
+        has_data = getattr(self.mw, "_has_workspace_data", None)
+        if (
+            not getattr(self.mw, "session_path", None)
+            and callable(has_data)
+            and not has_data()
+        ):
+            return
+        mark_dirty = getattr(self.mw, "_mark_dirty", None)
+        if callable(mark_dirty):
+            mark_dirty()
+
     def remove(self, mesh_id: str, *, refresh: bool = True) -> None:
         if not self._can_mutate() or mesh_id not in self.mw.mesh_layers:
             return
         self._remove_meshes(
             mesh_subtree_postorder(self.mw.mesh_layers, mesh_id), refresh,
         )
+        self._mark_dirty_after_removal()
 
     def _remove_single_mesh(self, mesh_id: str) -> None:
         self.mw.mesh_polyline_manager.remove_mesh(mesh_id, update_actions=False)
         self.mw.surface_mapping_manager.remove(mesh_id, refresh=False)
+        hover = getattr(self.mw, "scene_hover_controller", None)
+        if hover is not None:
+            hover.on_mesh_removed(mesh_id)
         self.mw.vtk_panel.remove_mesh_layer(mesh_id, render=False)
         self.cancel_overlays(mesh_id, update_actions=False)
         self.cancel_texture(mesh_id, update_actions=False)
@@ -617,6 +674,22 @@ class MeshManager(QObject):
             self._texture_cache.remove(mesh_id)
         del self.mw.mesh_layers[mesh_id]
         self.mw._session_source_associations.pop(f"mesh:{mesh_id}", None)
+
+    def removal_order(self, mesh_ids):
+        layers = self.mw.mesh_layers
+        selected = set(mesh_ids)
+        order = mesh_subtree_postorder(layers)
+        for key in reversed(order):
+            if layers[key].get("parent_id") in selected:
+                selected.add(key)
+        return [key for key in order if key in selected]
+
+    def remove_selected(self, mesh_ids):
+        if self._can_mutate():
+            order = self.removal_order(mesh_ids)
+            if order:
+                self._remove_meshes(order, True)
+                self._mark_dirty_after_removal()
 
     def _remove_meshes(self, mesh_ids: list[str], refresh: bool) -> None:
         worker = self.mw._mesh_loader_thread
@@ -652,21 +725,30 @@ class MeshManager(QObject):
         previous = layer["visible"]
         if visible == previous:
             return
+        mapping = getattr(self.mw, "surface_mapping_manager", None)
+        owner = mapping.for_mesh(mesh_id) if mapping is not None else None
+        presentation = owner.presentation if owner is not None else None
+        render = not (layer.get("polylines") or self.mw.mesh_polyline_mesh_id == mesh_id)
         self.mw._mesh_commit_active = True
         try:
+            layer["visible"] = visible
             self.mw.vtk_panel.set_mesh_layer_visibility(
                 mesh_id, visible, layer=layer,
-                render=not (
-                    layer.get("polylines")
-                    or self.mw.mesh_polyline_mesh_id == mesh_id
-                ),
+                render=render and presentation is None,
             )
-            layer["visible"] = visible
+            if presentation is not None:
+                if render:
+                    presentation.render()
+                else:
+                    presentation.sync()
         except Exception:
+            layer["visible"] = previous
             try:
                 self.mw.vtk_panel.set_mesh_layer_visibility(
                     mesh_id, previous, layer=layer, render=False,
                 )
+                if presentation is not None:
+                    presentation.sync()
             except Exception:
                 logger.exception("Could not restore mesh visibility")
             raise
@@ -678,6 +760,9 @@ class MeshManager(QObject):
         else:
             self.cancel_overlays(mesh_id)
         self.mw.mesh_polyline_manager.sync_visibility(mesh_id)
+        hover = getattr(self.mw, "scene_hover_controller", None)
+        if hover is not None:
+            hover.refresh_highlights(render=True)
         self.mw.data_panel_manager.update_mesh_items(mesh_id)
 
     def set_component_visible(
@@ -702,19 +787,40 @@ class MeshManager(QObject):
         previous = preference["enabled"]
         if previous == visible:
             return
+        mapping = getattr(self.mw, "surface_mapping_manager", None)
+        owner = mapping.for_mesh(mesh_id) if mapping is not None else None
+        presentation = owner.presentation if component == "surface" and owner else None
         self.mw._mesh_commit_active = True
         try:
             preference["enabled"] = visible
             rendered = self.mw.vtk_panel.set_mesh_layer_visibility(
-                mesh_id, layer["visible"], layer=layer, render=layer["visible"],
+                mesh_id, layer["visible"], layer=layer,
+                render=layer["visible"] and presentation is None,
             )
+            if presentation is not None:
+                if layer["visible"]:
+                    presentation.render()
+                    rendered = True
+                else:
+                    presentation.sync()
         except Exception:
             preference["enabled"] = previous
+            try:
+                self.mw.vtk_panel.set_mesh_layer_visibility(
+                    mesh_id, layer["visible"], layer=layer, render=False,
+                )
+                if presentation is not None:
+                    presentation.sync()
+            except Exception:
+                logger.exception("Could not restore mesh component visibility")
             raise
         finally:
             self.mw._mesh_commit_active = False
         if component == "surface":
             self.mw.mesh_polyline_manager.sync_visibility(mesh_id, render=not rendered)
+            hover = getattr(self.mw, "scene_hover_controller", None)
+            if hover is not None:
+                hover.refresh_highlights(render=True)
             if not visible:
                 self.cancel_texture(mesh_id)
             else:
@@ -767,6 +873,9 @@ class MeshManager(QObject):
             target.update(changes)
         if component == "surface":
             self.mw.mesh_polyline_manager.sync_visibility(mesh_id, render=False)
+            hover = getattr(self.mw, "scene_hover_controller", None)
+            if hover is not None:
+                hover.refresh_highlights(render=True)
         self.mw.data_panel_manager.update_mesh_properties()
 
     def change_color(self, mesh_id: str, component: MeshComponent = "surface") -> None:

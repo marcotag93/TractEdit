@@ -10,11 +10,14 @@ tunnel glyph view, and resetting ODF state on removal or bundle closure.
 from __future__ import annotations
 
 import logging
+import struct
+import zlib
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ..render_batch import batch_render, request_render
+from ..render_sampling import sample_render_ids
 from ..utils import signals_blocked
 
 if TYPE_CHECKING:
@@ -39,15 +42,35 @@ class ODFManager:
     def reset_odf_state(self) -> None:
         """Clear all ODF data fields and reset the ODF tunnel menu action."""
         mw = self.mw
+        worker = getattr(mw, "_odf_load_worker", None)
+        if worker is not None:
+            worker.cancel()
         mw.odf_data = None
+        slices_action = getattr(mw, "view_odf_slices_action", None)
+        if slices_action is not None:
+            with signals_blocked(slices_action):
+                slices_action.setChecked(False)
+                slices_action.setEnabled(False)
+        grid_menu = getattr(mw, "odf_grid_menu", None)
+        if grid_menu is not None:
+            grid_menu.setEnabled(False)
+        panel = getattr(mw, "vtk_panel", None)
+        if panel is not None and getattr(panel, "_odf_slice_overlay", None) is not None:
+            panel.set_odf_slice_overlay(False)
         mw.odf_affine = None
         mw.odf_path = None
+        assoc_cache = getattr(mw, "_session_source_associations", None)
+        if isinstance(assoc_cache, dict):
+            assoc_cache.pop("odf", None)
         mw.odf_sh_order = 0
+        mw.odf_basis_type = "tournier07"
         mw.odf_sphere = None
         mw.odf_basis_matrix = None
         mw.odf_tunnel_sphere = None
         mw.odf_tunnel_basis = None
         mw.odf_tunnel_is_visible = False
+        mw._odf_tunnel_indices = None
+        mw._odf_tunnel_source = None
         mw._session_deferred_odf = False
         mw._session_deferred_odf_owner = None
         if getattr(mw, "view_odf_tunnel_action", None) is not None:
@@ -60,71 +83,108 @@ class ODFManager:
         mw = self.mw
         mw_mod = _mw_mod()
 
-        file_path, _ = mw_mod.choose_input(
+        file_path, selected_filter = mw_mod.choose_input(
             mw_mod.QFileDialog.getOpenFileName,
             mw,
             "Load ODF (SH Coefficients)",
             "",
-            "NIfTI Files (*.nii *.nii.gz)",
+            "MRtrix3 / Tournier07 (*.nii *.nii.gz);;Descoteaux07 (*.nii *.nii.gz)",
         )
         if not file_path:
             return
 
-        try:
-            mw.vtk_panel.update_status("Loading ODF data...")
-            mw_mod.QApplication.processEvents()
+        from ..session.io import SessionCancelled, checkpoint, source_stamp
+        from ..session.state import build_source_association
+        from ..workers import run_bundle_calculation
 
-            img = mw_mod.nib.load(file_path)
-            data = img.get_fdata()
-            affine = img.affine
+        seed_association = isinstance(getattr(mw, "_session_source_associations", None), dict)
 
-            # Validate Shape
-            if data.ndim != 4:
-                mw_mod.QMessageBox.warning(
-                    mw, "ODF Error", "File must be a 4D volume (SH coefficients)."
-                )
-                return
+        basis_type = (
+            "descoteaux07"
+            if (selected_filter or "").startswith("Descoteaux07")
+            else "tournier07"
+        )
 
-            n_coeffs = data.shape[-1]
+        def prepare(cancelled):
             try:
-                sh_order = mw_mod.odf_utils.calculate_sh_order(n_coeffs)
-            except ValueError as e:
-                mw_mod.QMessageBox.warning(mw, "ODF Error", str(e))
-                return
-
-            mw.odf_data = data
-            mw._session_deferred_odf = False
-            mw.odf_affine = affine
-            mw.odf_path = file_path
-            mw.odf_sh_order = sh_order
-
-            # Pre-compute Sphere and Basis (Tournier07)
-            mw.odf_sphere = mw_mod.odf_utils.generate_symmetric_sphere(
-                radius=1.0, subdivisions=3
+                before_stamp = source_stamp(file_path)
+            except OSError:
+                before_stamp = None
+            data, affine, sh_order = mw_mod.odf_utils.load_odf_coefficients(
+                file_path, cancelled
             )
-            mw.vtk_panel.update_status("Computing SH Basis...")
-            mw_mod.QApplication.processEvents()
-
-            mw.odf_basis_matrix = mw_mod.odf_utils.compute_sh_basis(
-                mw.odf_sphere.vertices, sh_order, basis_type="tournier07"
+            sphere = mw_mod.odf_utils.generate_symmetric_sphere(radius=1.0, subdivisions=3)
+            basis = mw_mod.odf_utils.compute_sh_basis(
+                sphere.vertices, sh_order, basis_type=basis_type
             )
-
-            # Lower-resolution sphere for lightweight tunnel rendering
-            # (subdivisions=2 -> 162 vertices vs 642, ~4x fewer polygons)
-            mw.odf_tunnel_sphere = mw_mod.odf_utils.generate_symmetric_sphere(
+            checkpoint(cancelled)
+            tunnel_sphere = mw_mod.odf_utils.generate_symmetric_sphere(
                 radius=1.0, subdivisions=2
             )
-            mw.odf_tunnel_basis = mw_mod.odf_utils.compute_sh_basis(
-                mw.odf_tunnel_sphere.vertices, sh_order, basis_type="tournier07"
+            tunnel_basis = mw_mod.odf_utils.compute_sh_basis(
+                tunnel_sphere.vertices, sh_order, basis_type=basis_type
             )
+            association = None
+            if seed_association and before_stamp is not None:
+                try:
+                    association = build_source_association(
+                        file_path, [data, affine], before_stamp=before_stamp,
+                        cancelled=cancelled,
+                    )
+                except SessionCancelled:
+                    raise
+                except Exception:
+                    association = None
+                    logger.debug("ODF source association unavailable.", exc_info=True)
+            return (data, affine, sh_order, sphere, basis, tunnel_sphere,
+                    tunnel_basis, association)
+
+        try:
+            result = run_bundle_calculation(
+                mw, "Loading ODF data...", "_odf_load_worker", prepare
+            )
+            if result is None:
+                return
+            (data, affine, sh_order, sphere, basis, tunnel_sphere,
+             tunnel_basis, association) = result
+            mw.vtk_panel.remove_odf_actor()
+            self.reset_odf_state()
+            mw.odf_data = data
+            mw.odf_affine = affine
+            mw.odf_path = file_path
+            if association is not None:
+                mw._session_source_associations["odf"] = association
+            mw.odf_sh_order = sh_order
+            mw.odf_basis_type = basis_type
+            mw.odf_sphere = sphere
+            mw.odf_basis_matrix = basis
+            mw.odf_tunnel_sphere = tunnel_sphere
+            mw.odf_tunnel_basis = tunnel_basis
 
             mw.vtk_panel.update_status(
                 f"ODF Loaded (Order {sh_order}). Ready for Tunnel View."
             )
+            if getattr(mw, "session_path", None):
+                mark_dirty = getattr(mw, "_mark_dirty", None)
+                if callable(mark_dirty):
+                    mark_dirty()
             mw._update_action_states()
             mw._update_data_panel_display()
 
-        except (OSError, ValueError, TypeError) as e:
+        except SessionCancelled:
+            return
+        except ValueError as e:
+            mw_mod.QMessageBox.warning(mw, "ODF Error", str(e))
+        except (
+            OSError,
+            TypeError,
+            MemoryError,
+            EOFError,
+            struct.error,
+            zlib.error,
+            mw_mod.nib.filebasedimages.ImageFileError,
+            mw_mod.nib.spatialimages.HeaderDataError,
+        ) as e:
             logger.error(f"Error loading ODF: {e}", exc_info=True)
             mw_mod.QMessageBox.critical(
                 mw, "Load Error", f"Could not load ODF file:\n{e}"
@@ -148,28 +208,23 @@ class ODFManager:
         if mw.odf_data is None or mw.tractogram_data is None:
             return
 
-        # Apply Stride (Skip) to match visual representation
-        sorted_indices = sorted(list(mw.visible_indices))
-
-        # Apply the current render stride
-        stride = mw.render_stride
-        strided_indices = sorted_indices[::stride]
-
-        # Retrieve only the subset of streamlines
-        current_streamlines = [mw.tractogram_data[i] for i in strided_indices]
-
-        # Check Limit against the STRIDED count
-        if len(current_streamlines) > mw.MAX_ODF_STREAMLINES:
+        visible_ids = np.fromiter(mw.visible_indices, dtype=np.int64, count=len(mw.visible_indices))
+        visible_ids.sort()
+        strided_indices = sample_render_ids(
+            visible_ids, mw.render_stride, getattr(mw, "render_skip_percent", 0)
+        )
+        if len(strided_indices) > mw.MAX_ODF_STREAMLINES:
             mw_mod.QMessageBox.warning(
                 mw,
                 "Performance Warning",
-                f"Too many streamlines selected ({len(current_streamlines)}).\n"
+                f"Too many streamlines selected ({len(strided_indices)}).\n"
                 f"Limit is {mw.MAX_ODF_STREAMLINES}. \n\n"
                 f"Tip: Increase the 'Skip %' or use ROIs to reduce the count.",
             )
             mw.view_odf_tunnel_action.setChecked(False)
             return
 
+        current_streamlines = [mw.tractogram_data[i] for i in strided_indices]
         mw.vtk_panel.update_status("Computing Tunnel View...")
 
         # Initialize Progress Bar (4 steps total)
@@ -280,10 +335,16 @@ class ODFManager:
         """
         mw = self.mw
         try:
+            had_odf = mw.odf_data is not None
             if mw.vtk_panel:
                 mw.vtk_panel.remove_odf_actor()
 
             self.reset_odf_state()
+
+            if had_odf and getattr(mw, "session_path", None):
+                mark_dirty = getattr(mw, "_mark_dirty", None)
+                if callable(mark_dirty):
+                    mark_dirty()
 
             mw._update_data_panel_display()
             mw._update_action_states()

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="310" height="34" viewBox="0 0 310 34" role="img" aria-label="Download for LINUX: DEB (AMD64)">
+  <title>Download for LINUX: DEB (AMD64)</title>
+  <clipPath id="clip">
+    <rect width="310" height="34" rx="4"/>
+  </clipPath>
+  <g clip-path="url(#clip)">
+    <rect width="110" height="34" fill="#24292f"/>
+    <rect x="110" width="200" height="34" fill="#30363d"/>
+    <line x1="110" y1="0" x2="110" y2="34" stroke="#444c56" stroke-width="1"/>
+  </g>
+  <rect x="0.5" y="0.5" width="309" height="33" rx="3.5" fill="none" stroke="#444c56" stroke-width="1"/>
+  <g transform="translate(13 10) scale(0.583333)"><path d="M6.33 19.29L5.21 18.07L4.32 16.72L3.65 15.28L3.22 13.78L3.02 12.27L3.06 10.77L3.32 9.33L3.79 7.98L4.44 6.74L5.26 5.63L6.22 4.69L7.28 3.92L8.42 3.34L9.61 2.95L10.81 2.75L12.00 2.74L13.15 2.91L14.23 3.24L15.22 3.73L16.10 4.34L16.85 5.06L17.46 5.86L17.93 6.73L18.25 7.63L18.42 8.54L18.44 9.44L18.33 10.30L18.09 11.10L17.74 11.83L17.30 12.48L16.78 13.03L16.20 13.47L15.58 13.80L14.95 14.02L14.31 14.12L13.69 14.13L13.11 14.04L12.57 13.86L12.09 13.61L11.68 13.30L11.35 12.95L11.09 12.56L10.92 12.16L10.82 11.76L10.79 11.37L10.83 11.01L10.93 10.68L11.07 10.40" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <g font-family="Segoe UI,Verdana,Geneva,DejaVu Sans,Arial,sans-serif" font-size="10.5" text-anchor="middle" text-rendering="geometricPrecision">
+    <text x="69" y="21" fill="#e6edf3" font-weight="600" letter-spacing="0.6">LINUX</text>
+    <text x="210" y="21" fill="#ffffff" font-weight="700" letter-spacing="0.5">DEB (AMD64)</text>
+  </g>
+</svg>

@@ -147,9 +147,16 @@ class SceneManager:
     ) -> vtk.vtkCamera:
         """Orient or translate one orthographic camera in displayed RAS space."""
         vp = self.vtk_panel
-        affine = getattr(vp.main_window, "anatomical_image_affine", None)
-        if affine is None:
+        slice_mgr = getattr(vp, "slice_manager", None)
+        reslice_active = bool(
+            slice_mgr is not None and slice_mgr.is_reslice_active()
+        )
+        if reslice_active:
             affine = np.eye(4)
+        else:
+            affine = getattr(vp.main_window, "anatomical_image_affine", None)
+            if affine is None:
+                affine = np.eye(4)
         direction, view_up = coordinates.camera_frame_from_affine(
             affine,
             slice_axis,
@@ -161,7 +168,36 @@ class SceneManager:
         cam = scene.GetActiveCamera()
         cam.SetParallelProjection(1)
         if reset_zoom_pan or slicer_actor is None:
-            scene.reset_camera()
+            if (
+                reslice_active
+                and slicer_actor is not None
+                and slice_mgr._ras_clip_bounds is not None
+            ):
+                lo, hi = slice_mgr._ras_clip_bounds
+                plane_pt = slice_mgr.slice_plane_origin(radiological=radiological)
+                x_min, x_max = (
+                    (-float(hi[0]), -float(lo[0]))
+                    if radiological
+                    else (float(lo[0]), float(hi[0]))
+                )
+                bounds = [
+                    x_min,
+                    x_max,
+                    float(lo[1]),
+                    float(hi[1]),
+                    float(lo[2]),
+                    float(hi[2]),
+                ]
+                coord = (
+                    float(plane_pt[slice_axis])
+                    if plane_pt is not None
+                    else 0.5 * (bounds[2 * slice_axis] + bounds[2 * slice_axis + 1])
+                )
+                bounds[2 * slice_axis] = coord
+                bounds[2 * slice_axis + 1] = coord
+                scene.ResetCamera(bounds)
+            else:
+                scene.reset_camera()
             cam.SetParallelProjection(1)
             focal_point = np.asarray(cam.GetFocalPoint())
             distance = cam.GetDistance()
@@ -169,10 +205,17 @@ class SceneManager:
             cam.SetFocalPoint(*focal_point)
             cam.SetViewUp(*view_up)
         else:
+            plane_point = (
+                slice_mgr.slice_plane_origin(radiological=radiological)
+                if reslice_active
+                else None
+            )
+            if plane_point is None:
+                plane_point = slicer_actor.GetCenter()
             new_position, new_focal = coordinates.translate_camera_to_plane(
                 cam.GetPosition(),
                 cam.GetFocalPoint(),
-                slicer_actor.GetCenter(),
+                plane_point,
                 direction,
             )
             if np.linalg.norm(new_focal - np.asarray(cam.GetFocalPoint())) > 1e-6:
@@ -180,7 +223,75 @@ class SceneManager:
                 cam.SetFocalPoint(*new_focal)
 
         scene.reset_clipping_range()
+        overlay = getattr(vp, "_odf_slice_overlay", None)
+        if overlay is not None:
+            overlay.ensure_clipping_range(("sagittal", "coronal", "axial")[slice_axis])
         return cam
+
+    def reorient_ortho_cameras(self) -> None:
+        """Re-align 2D cameras to the active slice mode while preserving zoom and pan."""
+        from .slice_manager import ORTHO_VIEW_SPECS
+
+        vp = self.vtk_panel
+        slice_mgr = getattr(vp, "slice_manager", None)
+        reslice_active = bool(
+            slice_mgr is not None and slice_mgr.is_reslice_active()
+        )
+        if reslice_active:
+            affine = np.eye(4)
+        else:
+            affine = getattr(vp.main_window, "anatomical_image_affine", None)
+            if affine is None:
+                affine = np.eye(4)
+
+        for spec in ORTHO_VIEW_SPECS:
+            scene = getattr(vp, f"{spec.name}_scene", None)
+            slicer_actor = getattr(vp, f"{spec.name}_slice_actor_2d", None) or getattr(
+                vp, f"{spec.name}_slice_actor", None
+            )
+            if scene is None or slicer_actor is None:
+                continue
+            try:
+                direction, view_up = coordinates.camera_frame_from_affine(
+                    affine,
+                    spec.slice_axis,
+                    spec.view_sign,
+                    spec.view_up_axis,
+                    radiological=spec.radiological,
+                )
+                cam = scene.GetActiveCamera()
+                old_scale = cam.GetParallelScale()
+                old_distance = max(float(cam.GetDistance()), 1.0)
+                old_focal = np.asarray(cam.GetFocalPoint(), dtype=np.float64)
+                plane_point = (
+                    slice_mgr.slice_plane_origin(radiological=spec.radiological)
+                    if reslice_active
+                    else None
+                )
+                if plane_point is None:
+                    plane_point = np.asarray(slicer_actor.GetCenter(), dtype=np.float64)
+                new_focal = (
+                    old_focal
+                    + np.dot(plane_point - old_focal, direction) * direction
+                )
+                cam.SetParallelProjection(1)
+                cam.SetFocalPoint(*new_focal)
+                cam.SetPosition(*(new_focal + direction * old_distance))
+                cam.SetViewUp(*view_up)
+                if old_scale > 0:
+                    cam.SetParallelScale(old_scale)
+                scene.reset_clipping_range()
+                overlay_2d = getattr(vp, "_odf_slice_overlay", None)
+                if overlay_2d is not None:
+                    overlay_2d.ensure_clipping_range(spec.name)
+                if spec.name == "sagittal":
+                    near, far = cam.GetClippingRange()
+                    cam.SetClippingRange(near * 0.01, far * 100)
+                    overlay = getattr(vp, "sagittal_overlay_renderer", None)
+                    if overlay is not None:
+                        overlay.SetActiveCamera(cam)
+            except (RuntimeError, ValueError, AttributeError) as e:
+                logger.error(f"Error reorienting {spec.name} camera: {e}")
 
     def reset_2d_view(self, view_type: str) -> None:
         """
@@ -255,7 +366,7 @@ class SceneManager:
         if (
             vp.main_window is None
             or vp.main_window.anatomical_image_data is None
-            or not all(vp.current_slice_indices.values())
+            or any(vp.current_slice_indices.get(axis) is None for axis in "xyz")
         ):
             self.clear_crosshairs()
             return
@@ -271,26 +382,50 @@ class SceneManager:
             y_min, y_max = vp.image_extents["y"]
             z_min, z_max = vp.image_extents["z"]
 
-            # Define line endpoints in WORLD coordinates
-            main_affine = vp.main_window.anatomical_image_affine
+            slice_mgr = getattr(vp, "slice_manager", None)
+            if (
+                slice_mgr is not None
+                and slice_mgr.is_reslice_active()
+                and slice_mgr.current_ras_point is not None
+                and slice_mgr._ras_bounds is not None
+            ):
+                rx, ry, rz = slice_mgr.current_ras_point
+                ras_min, ras_max = slice_mgr._ras_bounds
+                ax_line_x_p1 = np.array([rx, ras_min[1], rz])
+                ax_line_x_p2 = np.array([rx, ras_max[1], rz])
+                ax_line_y_p1 = np.array([ras_min[0], ry, rz])
+                ax_line_y_p2 = np.array([ras_max[0], ry, rz])
 
-            # Axial View (X-Y plane):
-            ax_line_x_p1 = coordinates.voxel_to_world([x, y_min, z], main_affine)
-            ax_line_x_p2 = coordinates.voxel_to_world([x, y_max, z], main_affine)
-            ax_line_y_p1 = coordinates.voxel_to_world([x_min, y, z], main_affine)
-            ax_line_y_p2 = coordinates.voxel_to_world([x_max, y, z], main_affine)
+                co_line_x_p1 = np.array([rx, ry, ras_min[2]])
+                co_line_x_p2 = np.array([rx, ry, ras_max[2]])
+                co_line_z_p1 = np.array([ras_min[0], ry, rz])
+                co_line_z_p2 = np.array([ras_max[0], ry, rz])
 
-            # Coronal View (X-Z plane):
-            co_line_x_p1 = coordinates.voxel_to_world([x, y, z_min], main_affine)
-            co_line_x_p2 = coordinates.voxel_to_world([x, y, z_max], main_affine)
-            co_line_z_p1 = coordinates.voxel_to_world([x_min, y, z], main_affine)
-            co_line_z_p2 = coordinates.voxel_to_world([x_max, y, z], main_affine)
+                sa_line_y_p1 = np.array([rx, ras_min[1], rz])
+                sa_line_y_p2 = np.array([rx, ras_max[1], rz])
+                sa_line_z_p1 = np.array([rx, ry, ras_min[2]])
+                sa_line_z_p2 = np.array([rx, ry, ras_max[2]])
+            else:
+                # Define line endpoints in WORLD coordinates
+                main_affine = vp.main_window.anatomical_image_affine
 
-            # Sagittal View (Y-Z plane):
-            sa_line_y_p1 = coordinates.voxel_to_world([x, y_min, z], main_affine)
-            sa_line_y_p2 = coordinates.voxel_to_world([x, y_max, z], main_affine)
-            sa_line_z_p1 = coordinates.voxel_to_world([x, y, z_min], main_affine)
-            sa_line_z_p2 = coordinates.voxel_to_world([x, y, z_max], main_affine)
+                # Axial View (X-Y plane):
+                ax_line_x_p1 = coordinates.voxel_to_world([x, y_min, z], main_affine)
+                ax_line_x_p2 = coordinates.voxel_to_world([x, y_max, z], main_affine)
+                ax_line_y_p1 = coordinates.voxel_to_world([x_min, y, z], main_affine)
+                ax_line_y_p2 = coordinates.voxel_to_world([x_max, y, z], main_affine)
+
+                # Coronal View (X-Z plane):
+                co_line_x_p1 = coordinates.voxel_to_world([x, y, z_min], main_affine)
+                co_line_x_p2 = coordinates.voxel_to_world([x, y, z_max], main_affine)
+                co_line_z_p1 = coordinates.voxel_to_world([x_min, y, z], main_affine)
+                co_line_z_p2 = coordinates.voxel_to_world([x_max, y, z], main_affine)
+
+                # Sagittal View (Y-Z plane):
+                sa_line_y_p1 = coordinates.voxel_to_world([x, y_min, z], main_affine)
+                sa_line_y_p2 = coordinates.voxel_to_world([x, y_max, z], main_affine)
+                sa_line_z_p1 = coordinates.voxel_to_world([x, y, z_min], main_affine)
+                sa_line_z_p2 = coordinates.voxel_to_world([x, y, z_max], main_affine)
 
             # Check if actors need to be created
             if vp.axial_crosshair_actor is None:
@@ -350,6 +485,10 @@ class SceneManager:
             actor = vtk.vtkActor()
             setattr(vp, f"{plane}_crosshair_actor", actor)
             actor.SetMapper(mapper)
+            actor.SetVisibility(
+                bool(getattr(vp.main_window, "image_is_visible", True))
+                and bool(getattr(vp.slice_manager, "show_crosshairs", True))
+            )
             prop = actor.GetProperty()
             prop.SetColor(1, 1, 0)
             prop.SetLineWidth(1.0)
@@ -377,6 +516,9 @@ class SceneManager:
 
         # Instruction Text Actor
         vp.instruction_text_actor = actors.create_instruction_text_actor()
+        vp.instruction_text_actor.SetVisibility(
+            getattr(vp.main_window, "tractogram_data", None) is not None
+        )
         vp.scene.add(vp.instruction_text_actor)
 
         # Axes Actor

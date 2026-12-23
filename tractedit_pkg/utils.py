@@ -16,6 +16,8 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from typing import Any, List, Generator
 
+from .locale_guard import c_numeric_locale
+
 logger = logging.getLogger(__name__)
 
 
@@ -63,6 +65,7 @@ class ColorMode(enum.Enum):
     DEFAULT: int = 0
     ORIENTATION: int = 1
     SCALAR: int = 2
+    LOCAL_TANGENT: int = 3
 
 
 # ============================================================================
@@ -192,7 +195,8 @@ def write_vtk_polydata(writer: Any, poly_data: Any, output_path: str) -> None:
     try:
         writer.SetFileName(output_path)
         writer.SetInputData(poly_data)
-        result = writer.Write()
+        with c_numeric_locale():
+            result = writer.Write()
         error_code = writer.GetErrorCode()
     finally:
         writer.RemoveObserver(observer)

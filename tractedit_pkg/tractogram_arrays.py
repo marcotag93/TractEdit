@@ -172,10 +172,11 @@ def collect_arrays(mw) -> list[DataArray]:
         for name, values in (mapping or {}).items()
         if name != "_tractedit_bboxes"
     ]
-    owner = getattr(mw, "trx_file_reference", None)
+    from .trx_groups import group_data_for_window
+
     arrays.extend(
         DataArray("group", name, values, group)
-        for group, mapping in (getattr(owner, "data_per_group", None) or {}).items()
+        for group, mapping in group_data_for_window(mw).items()
         for name, values in mapping.items()
     )
     return arrays

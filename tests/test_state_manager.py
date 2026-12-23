@@ -234,6 +234,20 @@ class TestSelectionOperations:
             "Clear: No active selection."
         )
 
+    def test_clear_selection_exits_stuck_inversion_when_selected_empty(
+        self, state_manager, mock_main_window
+    ):
+        """Clearing exits active inversion even if selected indices are empty."""
+        mock_main_window.selected_streamline_indices = set()
+        mock_main_window._inversion_active = True
+        mock_main_window._inversion_keeper_indices = {0}
+
+        state_manager.perform_clear_selection()
+
+        assert mock_main_window._inversion_active is False
+        assert mock_main_window._inversion_keeper_indices == set()
+        mock_main_window.vtk_panel.clear_invert_contour.assert_called_once()
+
     def test_delete_selection(self, state_manager, mock_main_window):
         """Deleting selection removes indices and pushes to undo stack."""
         mock_main_window.selected_streamline_indices = {1, 2}
@@ -330,6 +344,7 @@ class TestROIUndoRedo:
         assert action["roi_name"] == "test_roi"
         np.testing.assert_array_equal(action["voxel_indices"], [123])
         np.testing.assert_array_equal(action["voxel_values"], [1])
+        mock_main_window._update_action_states.assert_called_once()
 
     def test_save_roi_state_nonexistent_roi(self, state_manager, mock_main_window):
         """Saving state for a non-existent ROI does nothing."""
@@ -337,6 +352,48 @@ class TestROIUndoRedo:
             pass
 
         assert len(mock_main_window.unified_undo_stack) == 0
+
+    def test_brush_patch_uses_volume_indices(self, state_manager, mock_main_window):
+        data = np.zeros((12, 14, 16), dtype=np.float32, order="F")
+        mock_main_window.roi_layers["roi"] = {"data": data, "affine": np.eye(4)}
+        mock_main_window.vtk_panel.sphere_params_per_roi = {}
+        mock_main_window.vtk_panel.rectangle_params_per_roi = {}
+        bounds = (slice(5, 7), slice(3, 8), slice(9, 10))
+        baseline = state_manager._capture_roi_baseline("roi", bounds)
+        assert baseline["data_snapshot"].shape == (2, 5, 1)
+        with state_manager.roi_modification("roi", bounds):
+            data[bounds] = 2.5
+        edited = data.copy()
+        action, = mock_main_window.unified_undo_stack
+        np.testing.assert_array_equal(action["voxel_indices"], np.flatnonzero(data))
+        state_manager.perform_undo()
+        assert not data.any()
+        state_manager.perform_redo()
+        np.testing.assert_array_equal(data, edited)
+
+    def test_brush_patch_normalizes_open_and_negative_bounds(
+        self, state_manager, mock_main_window
+    ):
+        data = np.zeros((6, 7, 8), dtype=np.uint8)
+        mock_main_window.roi_layers["roi"] = {"data": data, "affine": np.eye(4)}
+        mock_main_window.vtk_panel.sphere_params_per_roi = {}
+        mock_main_window.vtk_panel.rectangle_params_per_roi = {}
+        bounds = (slice(None, 2), slice(-2, None), slice(3, 5))
+        with state_manager.roi_modification("roi", bounds):
+            data[1, 6, 4] = 1
+        edited = data.copy()
+        action, = mock_main_window.unified_undo_stack
+        np.testing.assert_array_equal(action["voxel_indices"], np.flatnonzero(data))
+        state_manager.perform_undo()
+        assert not data.any()
+        state_manager.perform_redo()
+        np.testing.assert_array_equal(data, edited)
+
+        with pytest.raises(ValueError, match="unit-step"):
+            with state_manager.roi_modification(
+                "roi", (slice(0, 6, 2), slice(0, 7), slice(0, 8))
+            ):
+                pass
 
     def test_undo_roi_modification(self, state_manager, mock_main_window):
         """Undoing an ROI modification restores the previous data snapshot."""

@@ -47,6 +47,7 @@ if __package__:
     from .kernels import (
         register_mesh_validation_kernels,
         register_obj_kernels,
+        register_surface_kernels,
         register_streamline_kernels,
     )
 else:
@@ -55,6 +56,7 @@ else:
     from kernels import (
         register_mesh_validation_kernels,
         register_obj_kernels,
+        register_surface_kernels,
         register_streamline_kernels,
     )
 
@@ -139,7 +141,7 @@ def _ensure_msvc_env() -> None:
     for line in result.stdout.splitlines():
         if "=" in line:
             key, _, value = line.partition("=")
-            if key in _MSVC_ENV_WHITELIST:
+            if key.upper() in _MSVC_ENV_WHITELIST:
                 os.environ[key] = value
 
     os.environ["DISTUTILS_USE_SDK"] = "1"
@@ -194,6 +196,7 @@ def _register_functions(compiler: CC) -> None:
     register_streamline_kernels(compiler)
     register_mesh_validation_kernels(compiler)
     register_obj_kernels(compiler)
+    register_surface_kernels(compiler)
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ coronal, and sagittal slice views.
 # ============================================================================
 
 import logging
+import math
 from typing import TYPE_CHECKING
 
 import vtk
@@ -53,6 +54,7 @@ class CustomInteractorStyle2D(vtk.vtkInteractorStyleImage):
         self._is_adjusting_radius = False
         self._preview_radius = 0.0
         self._preview_view_type = "axial"
+        self._window_drag = None
 
         # Add event listeners for default VTK events
         self.AddObserver(vtk.vtkCommand.LeftButtonPressEvent, self.OnLeftButtonDown)
@@ -70,6 +72,12 @@ class CustomInteractorStyle2D(vtk.vtkInteractorStyleImage):
         """Handles left mouse button press."""
         # Call the VTKPanel's navigation or drawing logic
         if self.vtk_panel:
+            interactor = self.GetInteractor()
+            display = self.vtk_panel.slice_manager
+            if (interactor.GetShiftKey() and not interactor.GetControlKey()
+                    and display.window_level is not None):
+                self._window_drag = (interactor.GetEventPosition(), display.window_level)
+                return
             if self.vtk_panel.is_drawing_mode:
                 # Drawing mode - set active flag and draw
                 self.vtk_panel.is_drawing_active = True
@@ -84,6 +92,9 @@ class CustomInteractorStyle2D(vtk.vtkInteractorStyleImage):
     def OnLeftButtonUp(self, obj: vtk.vtkObject, event_id: str) -> None:
         """Handles left mouse button release."""
         if not self.vtk_panel:
+            return
+        if self._window_drag is not None:
+            self._window_drag = None
             return
 
         was_drawing = self.vtk_panel.is_drawing_active
@@ -109,6 +120,16 @@ class CustomInteractorStyle2D(vtk.vtkInteractorStyleImage):
     def OnMouseMove(self, obj: vtk.vtkObject, event_id: str) -> None:
         """Handles mouse move."""
         if self.vtk_panel:
+            if self._window_drag is not None:
+                (x0, y0), (width, level) = self._window_drag
+                interactor = self.GetInteractor()
+                x, y = interactor.GetEventPosition()
+                w, h = interactor.GetRenderWindow().GetSize()
+                gain = math.exp(max(-8, min(8, 3 * (x - x0) / max(w, 1))))
+                self.vtk_panel.slice_manager.set_window_level(
+                    width * gain, level + width * (y - y0) / max(h, 1)
+                )
+                return
             if self.vtk_panel.is_drawing_mode and self.vtk_panel.is_drawing_active:
                 # Drawing while dragging (continuous)
                 self.vtk_panel.drawing_manager.handle_draw_on_2d(self.GetInteractor())

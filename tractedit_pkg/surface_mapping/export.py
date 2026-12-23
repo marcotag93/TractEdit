@@ -16,6 +16,7 @@ import numpy as np
 
 from .. import __version__
 from .models import EndpointStatus, IntersectionClass, _check_cancel
+from ..locale_guard import c_numeric_locale
 from ..transactional_io import staged_output_set
 
 if TYPE_CHECKING:
@@ -207,7 +208,9 @@ def _write_vtp(path, data, cancel_check=None):
         writer.AddObserver(
             "ProgressEvent", lambda *_: writer.SetAbortExecute(bool(cancel_check()))
         )
-    if writer.Write() != 1 or writer.GetErrorCode():
+    with c_numeric_locale():
+        wrote = writer.Write()
+    if wrote != 1 or writer.GetErrorCode():
         _check_cancel(cancel_check)
         raise OSError(f"Could not write VTP: {path.name}")
     _check_cancel(cancel_check)

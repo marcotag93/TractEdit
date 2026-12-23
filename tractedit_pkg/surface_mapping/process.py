@@ -419,7 +419,6 @@ def _sample_overlaps(intervals, lines, cancel):
 def _compute(directory, cancelled, channel):
     folder = Path(directory)
     maps = []
-    result = None
 
     def load(name):
         array = np.load(folder / f"{name}.npy", mmap_mode="r", allow_pickle=False)
@@ -450,19 +449,51 @@ def _compute(directory, cancelled, channel):
         )
         geometry.key = request.geometry_key
         phase("locator")
-        geometry.get_locator()
+        if "endpoint_proximity" in request.parameters.modes:
+            geometry.get_locator()
         phase("query")
         lines = _Snapshots(load("ids"), load("offsets"), load("line-points"), count)
         output = folder / "output"
         output.mkdir()
-        if request.parameters.mode == "endpoint_proximity":
-            from .endpoints import map_endpoints
-
-            required = 2 * len(request.streamline_ids) * ENDPOINT_DTYPE.itemsize
-            required += sum(getattr(geometry, name).nbytes for name in _GEOMETRY_ARRAYS)
+        if "endpoint_proximity" in request.parameters.modes:
+            required = sum(getattr(geometry, name).nbytes for name in _GEOMETRY_ARRAYS)
+            required += 2 * len(request.streamline_ids) * ENDPOINT_DTYPE.itemsize
             required += len(geometry.points_ras) * 17
             if shutil.disk_usage(folder).free < required:
                 raise OSError("Insufficient temporary disk space for surface mapping")
+        for name in _GEOMETRY_ARRAYS:
+            _save_array(
+                output / f"{name}.npy", getattr(geometry, name), cancelled.is_set
+            )
+        for index, mode in enumerate(request.parameters.modes):
+            if index:
+                phase("query")
+            destination = output if index == 0 else output / mode
+            destination.mkdir(exist_ok=True)
+            _compute_mode(destination, _mode_request(request, mode), geometry, lines,
+                          cancelled, phase, maps)
+    except Exception as error:
+        (folder / "error.json").write_text(
+            json.dumps(str(error)[:4096] or type(error).__name__), "utf-8"
+        )
+    finally:
+        for array in maps:
+            array._mmap.close()
+        channel.close()
+
+
+def _mode_request(request, mode):
+    if request.parameters.mode == mode:
+        return request
+    return replace(request, parameters=replace(request.parameters, mode=mode))
+
+
+def _compute_mode(output, request, geometry, lines, cancelled, phase, maps):
+    result = None
+    try:
+        if request.parameters.mode == "endpoint_proximity":
+            from .endpoints import map_endpoints
+
             records = np.lib.format.open_memmap(
                 output / "endpoints.npy",
                 mode="w+",
@@ -485,15 +516,11 @@ def _compute(directory, cancelled, channel):
                 geometry,
                 request,
                 lines,
-                output_directory=folder,
+                output_directory=output,
                 cancel_check=cancelled.is_set,
                 progress=phase,
             )
         phase("presentation")
-        for name in _GEOMETRY_ARRAYS:
-            _save_array(
-                output / f"{name}.npy", getattr(geometry, name), cancelled.is_set
-            )
         result_names = []
         for name in _RESULT_ARRAYS:
             array = getattr(result, name)
@@ -556,21 +583,17 @@ def _compute(directory, cancelled, channel):
             )
         _check_cancel(cancelled.is_set)
         (output / "complete.json").write_text(json.dumps(document), "utf-8")
-    except Exception as error:
-        (folder / "error.json").write_text(
-            json.dumps(str(error)[:4096] or type(error).__name__), "utf-8"
-        )
     finally:
         if result is not None:
             result.close()
-        for array in maps:
-            array._mmap.close()
-        channel.close()
 
 
 class _Storage:
-    def __init__(self, directory):
-        self.directory, self.maps = directory, []
+    def __init__(self, directory, shared=None):
+        self.directory = directory
+        self.maps = [] if shared is None else shared.maps
+        self.owners = set() if shared is None else shared.owners
+        self.owners.add(self)
 
     def load(self, name):
         array = np.load(
@@ -582,6 +605,11 @@ class _Storage:
         return array
 
     def close(self):
+        if self not in self.owners:
+            return
+        self.owners.remove(self)
+        if self.owners:
+            return
         for array in self.maps:
             array._mmap.close()
         self.maps.clear()
@@ -660,34 +688,54 @@ def _restore(directory, request):
             diagnostics=SurfaceGeometryDiagnostics(**document["geometry_diagnostics"]),
             polydata=polydata,
         )
-        result = SurfaceMappingResult(
-            request,
-            SurfaceMappingDiagnostics(**document["diagnostics"]),
-            geometry.diagnostics,
-            _storage=storage,
-            **{name: storage.load(name) for name in document["result_arrays"]},
-        )
-        return SurfaceMappingBundle(
-            result,
-            geometry,
-            *(
-                storage.load(name)
-                for name in (
-                    "marker_points",
-                    "marker_classes",
-                    "associated_ids",
-                    "overlap_points",
+        primary = _mode_request(request, request.parameters.modes[0])
+        bundle = _restore_mode(storage, primary, geometry, document)
+        if request.parameters.mode == "both":
+            mode = "surface_intersections"
+            companion = _Storage(directory, shared=storage)
+            try:
+                document = json.loads((folder / mode / "complete.json").read_text("utf-8"))
+                bundle.companion = _restore_mode(
+                    companion, _mode_request(request, mode), geometry, document, mode
                 )
-            ),
-            document["marker_count"],
-            document["overlap_count"],
-            document["overlap_segment_count"],
-            tuple(document["endpoint_contributions_range"]),
-            tuple(document["endpoint_density_range"]),
-        )
+            except BaseException:
+                companion.close()
+                raise
+        return bundle
     except BaseException:
         storage.close()
         raise
+
+
+def _restore_mode(storage, request, geometry, document, subfolder=""):
+    def load(name):
+        return storage.load(Path(subfolder) / name)
+
+    result = SurfaceMappingResult(
+        request,
+        SurfaceMappingDiagnostics(**document["diagnostics"]),
+        geometry.diagnostics,
+        _storage=storage,
+        **{name: load(name) for name in document["result_arrays"]},
+    )
+    return SurfaceMappingBundle(
+        result,
+        geometry,
+        *(
+            load(name)
+            for name in (
+                "marker_points",
+                "marker_classes",
+                "associated_ids",
+                "overlap_points",
+            )
+        ),
+        document["marker_count"],
+        document["overlap_count"],
+        document["overlap_segment_count"],
+        tuple(document["endpoint_contributions_range"]),
+        tuple(document["endpoint_density_range"]),
+    )
 
 
 def run_surface_mapping(
@@ -705,27 +753,6 @@ def run_surface_mapping(
     The child owns all native analysis and is terminated after a 250 ms cancel
     grace period. Mappings close before Windows temporary directories retire.
     """
-    if request.parameters.mode == "both":
-        parameters = request.parameters
-        bundle = run_surface_mapping(
-            layer,
-            replace(request, parameters=replace(parameters, mode="endpoint_proximity")),
-            streamlines, cancel_check, progress, temporary_parent=temporary_parent,
-        )
-        try:
-            bundle.companion = run_surface_mapping(
-                layer,
-                replace(
-                    request,
-                    parameters=replace(parameters, mode="surface_intersections"),
-                ),
-                streamlines, cancel_check, progress, temporary_parent=temporary_parent,
-            )
-            _check_cancel(cancel_check)
-            return bundle
-        except BaseException:
-            bundle.close()
-            raise
     directory = TemporaryDirectory(prefix="tractedit-surface-", dir=temporary_parent)
     transferred = False
     try:
@@ -755,6 +782,11 @@ def run_surface_mapping(
         if progress:
             progress("restore")
         bundle = _restore(directory, request)
+        try:
+            _check_cancel(cancel_check)
+        except BaseException:
+            bundle.close()
+            raise
         transferred = True
         return bundle
     finally:

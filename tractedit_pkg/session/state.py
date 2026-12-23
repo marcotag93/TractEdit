@@ -11,7 +11,13 @@ import uuid
 
 import numpy as np
 
-from .io import SessionError, checkpoint, checked_fingerprint, source_stamp
+from .io import (
+    BLOCK_BYTES,
+    SessionError,
+    checkpoint,
+    checked_fingerprint,
+    source_stamp,
+)
 from .mesh import (
     MESH_FIELDS,
     mesh_geometry_values,
@@ -113,6 +119,8 @@ def _validate_parameters(spheres, rectangles):
             ("corners", (8, 3)),
             ("voxel_min", (3,)),
             ("voxel_max", (3,)),
+            ("world_min", (3,)),
+            ("world_max", (3,)),
         ):
             if name not in ("start", "end") and name not in params:
                 continue
@@ -133,8 +141,32 @@ def _validate_parameters(spheres, rectangles):
 def capture_state(mw) -> dict[str, Any]:
     """Capture borrowed arrays while the caller prevents scene mutations."""
     state = {name: getattr(mw, name) for name in STATE_FIELDS}
+    if getattr(mw, "odf_basis_type", None) == "descoteaux07" and mw.odf_data is not None:
+        state["odf_basis_type"] = mw.odf_basis_type
+    if getattr(mw, "custom_atlas_colors", None):
+        state["custom_atlas_colors"] = mw.custom_atlas_colors.copy()
+    if vars(mw).get("authored_trx_groups"):
+        state["authored_trx_groups"] = mw.authored_trx_groups.copy()
+    if vars(mw).get("deleted_trx_groups"):
+        state["deleted_trx_groups"] = mw.deleted_trx_groups.copy()
+    if vars(mw).get("trx_group_filter"):
+        state["trx_group_filter"] = mw.trx_group_filter
+    if vars(mw).get("length_bounds") is not None:
+        state["length_bounds"] = mw.length_bounds
     if getattr(mw, "scalar_display", None) is not None:
         state["scalar_display"] = dict(mw.scalar_display)
+    sampled = getattr(mw, "sampled_scalar_names", ())
+    if sampled:
+        state["sampled_maps"] = {
+            name: mw.scalar_data_per_point[name]._data.reshape(-1) for name in sorted(sampled)
+        }
+    manager = getattr(mw.vtk_panel, "streamlines_manager", None)
+    if (
+        mw.tractogram_data is not None
+        and manager is not None
+        and (manager.width_scale != 1.0 or manager.slab_axis is not None)
+    ):
+        state["streamline_style"] = (manager.width_scale, manager.slab_axis, manager.slab_half_width)
     selection = anatomical_display_selection(mw)
     if selection is not None:
         state["anatomical_display"] = selection
@@ -181,9 +213,15 @@ def capture_state(mw) -> dict[str, Any]:
     state["streamline_count"] = (
         len(mw.tractogram_data) if mw.tractogram_data is not None else 0
     )
+    from ..mesh_io.cortical_overlay import copy_overlay_info
+
     state["mesh_layers"] = [
-        {**{field: layer[field] for field in MESH_FIELDS + ("texture", "polylines")
+        {**{field: layer[field] for field in MESH_FIELDS + ("texture", "polylines", "cortical_overlay")
             if field in layer},
+         **(
+             {"cortical_overlay_info": copy_overlay_info(layer["cortical_overlay_info"])}
+             if "cortical_overlay" in layer and "cortical_overlay_info" in layer else {}
+         ),
          "parent_id": layer.get("parent_id"),
          "presentation": {key: dict(value)
                           for key, value in layer["presentation"].items()}}
@@ -198,15 +236,23 @@ def capture_state(mw) -> dict[str, Any]:
     recipe = capture_recipe(getattr(mw, "surface_mapping_manager", None))
     if recipe is not None:
         state["surface_mapping_recipe"] = recipe
+    other = getattr(getattr(mw, "surface_mapping_manager", None), "other_meshes", {})
+    recipes = [r for mapping in other.values() if (r := capture_recipe(mapping)) is not None]
+    if recipes:
+        state["other_surface_mapping_recipes"] = recipes
     return state
 
 
-def _indices(values, count, name):
+def _indices(values, count, name, verified_intsets=None):
     if isinstance(values, set):
-        valid = all(
-            (type(v) is int or isinstance(v, np.integer)) and 0 <= v < count
-            for v in values
-        )
+        receipt = verified_intsets.get(id(values)) if verified_intsets else None
+        if receipt is not None and receipt[0] == len(values):
+            valid = receipt[0] == 0 or (receipt[1] >= 0 and receipt[2] < count)
+        else:
+            valid = all(
+                (type(v) is int or isinstance(v, np.integer)) and 0 <= v < count
+                for v in values
+            )
     elif isinstance(values, np.ndarray):
         valid = values.ndim == 1 and values.dtype.kind in "iu"
         valid = valid and (
@@ -218,7 +264,9 @@ def _indices(values, count, name):
         raise SessionError(f"Invalid streamline indices: {name}")
 
 
-def validate_state(state):
+def validate_state(
+    state, *, verified_intsets=None, skip_mesh_validation: bool = False
+):
     """Reject invalid references before any data reaches native consumers."""
     from ..reference_grid import validate_volume_geometry
     from ..utils import ColorMode
@@ -235,9 +283,47 @@ def validate_state(state):
     }
     if not isinstance(state, dict) or set(state) - {
         "mesh_layers", "surface_mapping_recipe", "standalone_polylines",
-        "anatomical_display", "scalar_display",
+        "sampled_maps", "streamline_style", "custom_atlas_colors", "odf_basis_type",
+        "authored_trx_groups", "deleted_trx_groups", "trx_group_filter",
+        "anatomical_display", "scalar_display", "length_bounds", "other_surface_mapping_recipes",
     } != required:
         raise SessionError("Invalid session state fields")
+    if state.get("odf_basis_type", "tournier07") not in ("descoteaux07", "tournier07"):
+        raise SessionError("Invalid ODF basis")
+    if "custom_atlas_colors" in state:
+        colors = state["custom_atlas_colors"]
+        if not isinstance(colors, dict) or any(
+            type(key) is not int or not -(2**31) <= key < 2**31
+            or not isinstance(value, tuple) or len(value) != 4
+            or any(type(c) is not int or not 0 <= c <= 255 for c in value)
+            for key, value in colors.items()
+        ):
+            raise SessionError("Invalid atlas lookup colours")
+    if "sampled_maps" in state:
+        maps = state["sampled_maps"]
+        if not isinstance(maps, dict) or not maps or any(
+            not isinstance(name, str) or not name or name.casefold() == "_tractedit_bboxes"
+            or any(not (c.isalnum() or c in "_-") for c in name)
+            or not isinstance(values, np.ndarray) or values.ndim != 1
+            or values.dtype.kind != "f" for name, values in maps.items()
+        ):
+            raise SessionError("Invalid sampled scalar maps")
+    if "streamline_style" in state:
+        style = state["streamline_style"]
+        if not isinstance(style, (tuple, list)) or len(style) != 3:
+            raise SessionError("Invalid streamline style")
+        scale, axis, width = style
+        if (type(scale) not in (int, float) or not 0.1 <= scale <= 20
+                or axis is not None and (type(axis) is not int or axis not in range(3))
+                or type(width) not in (int, float) or not 0.01 <= width <= 1000):
+            raise SessionError("Invalid streamline thickness or slab")
+    if "length_bounds" in state:
+        from ..streamline_length import validate_length_bounds
+
+        try:
+            validate_length_bounds(state["length_bounds"])
+        except (ValueError, OverflowError) as error:
+            raise SessionError(str(error)) from error
     if "scalar_display" in state:
         from ..tractogram_arrays import validate_scalar_display
 
@@ -252,8 +338,9 @@ def validate_state(state):
             validate_display_selection(state["anatomical_display"])
         except ValueError as error:
             raise SessionError(str(error)) from error
-    validate_mesh_records(state.get("mesh_layers", []))
-    validate_polyline_containers(state)
+    if not skip_mesh_validation:
+        validate_mesh_records(state.get("mesh_layers", []))
+        validate_polyline_containers(state)
     for name in (
         "_inversion_active",
         "_skip_user_disabled",
@@ -287,9 +374,46 @@ def validate_state(state):
     count = state["streamline_count"]
     if type(count) is not int or count < 0:
         raise SessionError("Invalid streamline count")
+    if {"authored_trx_groups", "deleted_trx_groups", "trx_group_filter"} & state.keys():
+        from ..trx_groups import valid_group_name
+
+        groups = state.get("authored_trx_groups", {})
+        names = state.get("trx_group_filter", ())
+        deleted = state.get("deleted_trx_groups", set())
+        if (
+            not isinstance(deleted, set)
+            or any(not isinstance(name, str) or not name for name in deleted)
+            or ("deleted_trx_groups" in state and not deleted)
+        ):
+            raise SessionError("Invalid deleted TRX groups")
+        if not isinstance(groups, dict):
+            raise SessionError("Invalid TRX group inventory")
+        for name, ids in groups.items():
+            if (
+                not valid_group_name(name)
+                or not isinstance(ids, np.ndarray)
+                or ids.ndim != 1
+                or ids.dtype.kind not in "iu"
+                or not ids.size
+                or int(ids[0]) < 0
+                or int(ids[-1]) >= count
+                or np.any(ids[1:] <= ids[:-1])
+            ):
+                raise SessionError("Invalid authored TRX group")
+        if (
+            len({name.casefold() for name in groups}) != len(groups)
+            or not isinstance(names, (tuple, list))
+            or any(not isinstance(name, str) or not name for name in names)
+            or len(set(names)) != len(names)
+            or not (groups or names or deleted)
+        ):
+            raise SessionError("Invalid TRX group names")
     from .surface_mapping import validate_recipe
 
     validate_recipe(state.get("surface_mapping_recipe"), state)
+    if "other_surface_mapping_recipes" in state:
+        from .surface_mapping import validate_other_recipes
+        validate_other_recipes(state)
     for name in (
         "manual_visible_indices",
         "visible_indices",
@@ -297,7 +421,7 @@ def validate_state(state):
         "_inversion_keeper_indices",
         "rendered_indices",
     ):
-        _indices(state[name], count, name)
+        _indices(state[name], count, name, verified_intsets)
     for name in (
         "manual_visible_indices",
         "visible_indices",
@@ -310,10 +434,11 @@ def validate_state(state):
         raise SessionError("Expected ordered rendering indices")
     if not state["visible_indices"] <= state["manual_visible_indices"]:
         raise SessionError("Visible fibers must survive manual deletions")
-    if not set(state["rendered_indices"].tolist()) <= state["visible_indices"]:
+    visible = state["visible_indices"]
+    if not all(index in visible for index in state["rendered_indices"].tolist()):
         raise SessionError("Rendered fibers are not visible")
     if state["odf_tunnel_indices"] is not None:
-        _indices(state["odf_tunnel_indices"], count, "ODF tunnel")
+        _indices(state["odf_tunnel_indices"], count, "ODF tunnel", verified_intsets)
         if len(state["odf_tunnel_indices"]) > 26000:
             raise SessionError("ODF tunnel exceeds the application limit")
     if state["odf_tunnel_is_visible"] and state["odf_tunnel_indices"] is None:
@@ -357,8 +482,13 @@ def validate_state(state):
         for modes in modes_by_layer.values():
             if (
                 not isinstance(modes, dict)
-                or set(modes) - {"include", "exclude", "select"}
-                or any(type(value) is not bool for value in modes.values())
+                or set(modes) - ({"include", "exclude", "select", "endpoints", "or_group"}
+                                 if modes_by_layer is state["roi_states"]
+                                 else {"include", "exclude", "select"})
+                or any(type(modes[k]) is not bool for k in ("include", "exclude", "select") if k in modes)
+                or ("endpoints" in modes and modes["endpoints"] not in ("either", "both"))
+                or ("or_group" in modes and (type(modes["or_group"]) is not int
+                                             or modes["or_group"] < 1 or not modes.get("include")))
             ):
                 raise SessionError("Invalid layer filter flags")
     for flags in (state["roi_visibility"], state["parcellation_region_visibility"]):
@@ -407,7 +537,9 @@ def validate_state(state):
             raise SessionError("Invalid history length")
         for action in actions:
             if action.get("action_type") == "STREAMLINE_DELETION":
-                _indices(action.get("deleted_indices"), count, "history")
+                _indices(
+                    action.get("deleted_indices"), count, "history", verified_intsets
+                )
             elif action.get("action_type") == "ROI_MODIFICATION":
                 key = action.get("roi_name")
                 if key not in layers:
@@ -532,6 +664,7 @@ def load_source(
             else file_io.AnatomicalImageLoaderThread
         )
         loader = cls(path, **(anatomical_display or {})) if role == "anatomy" else cls(path)
+        loader._seed_association = False
         result, errors = [], []
         loader.finished.connect(result.append, Qt.ConnectionType.DirectConnection)
         loader.error.connect(errors.append, Qt.ConnectionType.DirectConnection)
@@ -554,30 +687,22 @@ def load_source(
         finally:
             loader.discard_pending_result()
             set_loader(None)
+            loader = None
+    if role == "odf":
+        from ..odf_utils import load_odf_coefficients
+
+        data, affine, _ = load_odf_coefficients(path, cancelled)
+        return {"data": data, "affine": affine, "path": path}
     import nibabel as nib
-    from ..reference_grid import validate_volume_geometry, validate_affine
+    from ..logic.connectivity import _read_atlas_c_int32
+    from ..reference_grid import mask_spatial_metadata, validate_volume_geometry
 
     image = nib.load(path)
-    if role == "parcellation":
-        from ..logic.connectivity import _read_atlas_c_int32
-
-        validate_volume_geometry(image.dataobj, image.affine, "Parcellation")
-        data = _read_atlas_c_int32(image.dataobj)
-    else:
-        from ..odf_utils import calculate_sh_order
-
-        validate_affine(image.affine, "ODF")
-        if len(image.shape) != 4:
-            raise SessionError("ODF must have four dimensions")
-        calculate_sh_order(image.shape[-1])
-        data = image.get_fdata()
+    validate_volume_geometry(image.dataobj, image.affine, "Parcellation")
+    data = _read_atlas_c_int32(image.dataobj)
     checkpoint(cancelled)
-    result = {"data": data, "affine": image.affine, "path": path}
-    if role == "parcellation":
-        from ..reference_grid import mask_spatial_metadata
-
-        result["spatial"] = mask_spatial_metadata(image)
-    return result
+    return {"data": data, "affine": image.affine, "path": path,
+            "spatial": mask_spatial_metadata(image)}
 
 
 def dispose_sources(sources):
@@ -593,6 +718,7 @@ def dispose_sources(sources):
         if mesh_source_id(role) is not None:
             result.pop("polydata", None)
             result.pop("texture_preparation", None)
+            result.pop("_restored_layer", None)
 
 
 def associate_sources(mw, cancelled, progress, set_loader=lambda loader: None):
@@ -671,7 +797,7 @@ def associate_sources(mw, cancelled, progress, set_loader=lambda loader: None):
             if role == "tractogram":
                 pairs.extend(
                     [
-                        (mw.scalar_data_per_point or {}, result.get("scalars") or {}),
+                        (_source_point_fields(mw), result.get("scalars") or {}),
                         (
                             mw.data_per_streamline or {},
                             result.get("data_per_streamline") or {},
@@ -713,6 +839,12 @@ def associate_sources(mw, cancelled, progress, set_loader=lambda loader: None):
     return records
 
 
+def _source_point_fields(mw):
+    sampled = getattr(mw, "sampled_scalar_names", ())
+    return {name: values for name, values in (mw.scalar_data_per_point or {}).items()
+            if name not in sampled}
+
+
 def _source_values(mw, role):
     """Exactly the immutable input values compared by associate_sources."""
     identity = mesh_source_id(role)
@@ -728,7 +860,7 @@ def _source_values(mw, role):
     if role == "tractogram":
         values.extend(
             [
-                mw.scalar_data_per_point or {},
+                _source_point_fields(mw),
                 mw.data_per_streamline or {},
                 mw.original_trk_header,
                 mw.original_trk_affine,
@@ -751,6 +883,60 @@ def _source_values(mw, role):
     return values
 
 
+def source_values_from_payload(role: str, payload: dict[str, Any]) -> list[Any]:
+    """Return immutable scientific values matching _source_values for a loaded payload."""
+    if role == "mesh" or mesh_source_id(role) is not None:
+        return [
+            mesh_geometry_values(payload["polydata"]),
+            payload["space_metadata"],
+            mesh_attribute_values(payload["polydata"]),
+        ]
+    if role == "tractogram":
+        owner = payload.get("trx_obj")
+        return [
+            payload["streamlines"],
+            payload.get("scalars") or {},
+            payload.get("data_per_streamline") or {},
+            payload.get("header"),
+            payload.get("affine"),
+            payload.get("reference_grid"),
+            getattr(owner, "groups", {}) or {},
+            getattr(owner, "data_per_group", {}) or {},
+        ]
+    values = [payload["data"], payload["affine"]]
+    if role == "anatomy":
+        values.append(payload["reference_grid"])
+        image = payload.get("mmap_image")
+        if image is not None and len(getattr(image, "source_shape", ())) == 4:
+            values.append({"volume_index": image.volume_index, "rgb": image.rgb})
+    return values
+
+
+def build_source_association(
+    path: str,
+    values: list[Any],
+    *,
+    before_stamp: tuple[int, ...] | None = None,
+    record: dict[str, Any] | None = None,
+    cancelled=lambda: False,
+) -> tuple[dict[str, Any], str] | None:
+    """Compute a verified (record, signature) pair without reloading from disk."""
+    resolved = str(Path(path).resolve(strict=True))
+    if record is None:
+        record, stamp = checked_fingerprint(resolved, cancelled)
+        if before_stamp is not None and stamp != before_stamp:
+            return None
+    else:
+        record = {**record, "path": resolved}
+        stamp = before_stamp if before_stamp is not None else source_stamp(resolved)
+        if source_stamp(resolved) != stamp:
+            return None
+    signature = _content_digest(values, cancelled)
+    if source_stamp(resolved) != stamp:
+        return None
+    return (record.copy(), signature)
+
+
 def _content_digest(value, cancelled):
     """Bounded content proof, including in-place edits without version increments."""
     digest = hashlib.sha256()
@@ -766,14 +952,33 @@ def _content_digest(value, cancelled):
             if item.dtype.hasobject:
                 raise SessionError("Object arrays cannot identify scientific sources")
             token(("array", item.shape, item.dtype.descr))
-            for chunk in np.nditer(
-                item,
-                flags=["external_loop", "buffered", "zerosize_ok"],
-                order="C",
-                buffersize=262144,
-            ):
-                checkpoint(cancelled)
-                digest.update(chunk.tobytes())
+            if item.nbytes:
+                if item.flags.c_contiguous:
+                    raw = memoryview(item).cast("B")
+                    for offset in range(0, len(raw), BLOCK_BYTES):
+                        checkpoint(cancelled)
+                        digest.update(raw[offset : offset + BLOCK_BYTES])
+                else:
+                    row_bytes = (item.size // item.shape[0]) * item.dtype.itemsize
+                    if row_bytes <= 16 * 1024 * 1024:
+                        rows = max(1, (4 * 1024 * 1024) // max(1, row_bytes))
+                        for start in range(0, item.shape[0], rows):
+                            checkpoint(cancelled)
+                            slab = np.ascontiguousarray(item[start : start + rows])
+                            digest.update(memoryview(slab).cast("B"))
+                    else:
+                        for chunk in np.nditer(
+                            item,
+                            flags=["external_loop", "buffered", "zerosize_ok"],
+                            order="C",
+                            buffersize=262144,
+                        ):
+                            checkpoint(cancelled)
+                            digest.update(
+                                memoryview(chunk).cast("B")
+                                if chunk.flags.c_contiguous
+                                else chunk.tobytes()
+                            )
         elif hasattr(item, "_data") and hasattr(item, "_lengths"):
             token("ArraySequence")
             visit(item._lengths)
@@ -799,3 +1004,207 @@ def _content_digest(value, cancelled):
 
     visit(value)
     return digest.hexdigest()
+
+
+def _has_active_filters(states_map: dict[Any, Any]) -> bool:
+    return any(
+        isinstance(modes, dict) and (modes.get("include") or modes.get("exclude"))
+        for modes in states_map.values()
+    )
+
+
+def has_restorable_content(document: dict[str, Any]) -> bool:
+    """Return True when a session still contains at least one loadable layer."""
+    if document.get("sources"):
+        return True
+    state = document.get("state")
+    return isinstance(state, dict) and bool(state.get("standalone_polylines"))
+
+
+def prune_missing_sources(document: dict[str, Any], missing_roles) -> bool:
+    """Drop unresolved sources and dependent state so surviving layers load cleanly."""
+    from .mesh_texture import texture_asset_role, texture_references
+
+    missing = set(missing_roles)
+    if not missing:
+        return False
+    sources = document["sources"]
+    state = document["state"]
+    views = document["views"]
+    verified = getattr(document, "verified_sources", None)
+    filters_invalidated = False
+
+    if "tractogram" in missing:
+        state.pop("length_bounds", None)
+        state.pop("authored_trx_groups", None)
+        state.pop("deleted_trx_groups", None)
+        state.pop("trx_group_filter", None)
+        state.pop("sampled_maps", None)
+        state.pop("streamline_style", None)
+        state["streamline_count"] = 0
+        state["manual_visible_indices"] = set()
+        state["visible_indices"] = set()
+        state["selected_streamline_indices"] = set()
+        state["_inversion_active"] = False
+        state["_inversion_keeper_indices"] = set()
+        state["rendered_indices"] = np.empty(0, dtype=np.int64)
+        state["active_scalar_name"] = None
+        state.pop("scalar_display", None)
+        if state.get("current_color_mode") == "SCALAR":
+            state["current_color_mode"] = "DEFAULT"
+        state["odf_tunnel_indices"] = None
+        state["odf_tunnel_is_visible"] = False
+        state.pop("surface_mapping_recipe", None)
+        state.pop("other_surface_mapping_recipes", None)
+        for stack_name in ("unified_undo_stack", "unified_redo_stack"):
+            state["history"][stack_name] = [
+                action
+                for action in state["history"][stack_name]
+                if action.get("action_type") != "STREAMLINE_DELETION"
+            ]
+
+    if "anatomy" in missing:
+        if _has_active_filters(state.get("roi_states", {})):
+            filters_invalidated = True
+        state.pop("anatomical_display", None)
+        if "streamline_style" in state and state["streamline_style"][1] is not None:
+            scale, _, width = state["streamline_style"]
+            if scale == 1.0:
+                state.pop("streamline_style", None)
+            else:
+                state["streamline_style"] = (scale, None, width)
+        state["roi_layers"] = {}
+        state["roi_ids"] = {}
+        state["roi_opacities"] = {}
+        state["roi_visibility"] = {}
+        state["roi_states"] = {}
+        state["sphere_params"] = {}
+        state["rectangle_params"] = {}
+        state["current_drawing_roi"] = None
+        state["is_drawing_mode"] = False
+        state["is_eraser_mode"] = False
+        state["is_sphere_mode"] = False
+        state["is_rectangle_mode"] = False
+        for stack_name in ("unified_undo_stack", "unified_redo_stack"):
+            state["history"][stack_name] = [
+                action
+                for action in state["history"][stack_name]
+                if action.get("action_type") != "ROI_MODIFICATION"
+            ]
+        views["slices"] = {"x": None, "y": None, "z": None}
+        views["slice_actors"] = {}
+        views["roi_actors"] = {}
+
+    if "parcellation" in missing:
+        if _has_active_filters(state.get("parcellation_region_states", {})):
+            filters_invalidated = True
+        state.pop("custom_atlas_colors", None)
+        state["parcellation_labels"] = {}
+        state["parcellation_region_visibility"] = {}
+        state["parcellation_main_labels"] = set()
+        state["parcellation_label_colors"] = {}
+        state["parcellation_region_states"] = {}
+        state["parcellation_connected_labels"] = set()
+        state["_parcellation_overlay_visible"] = False
+        views["regions"] = {}
+
+    if "odf" in missing:
+        state.pop("odf_basis_type", None)
+        state["odf_tunnel_indices"] = None
+        state["odf_tunnel_is_visible"] = False
+
+    missing_mesh_ids = {
+        mid for role in missing if (mid := mesh_source_id(role)) is not None
+    }
+    missing_texture_roles = {role for role in missing if texture_asset_role(role)}
+    records = state.get("mesh_layers", [])
+    if missing_mesh_ids:
+        parent_of = {record["id"]: record.get("parent_id") for record in records}
+        surviving = []
+        for record in records:
+            if record["id"] in missing_mesh_ids:
+                continue
+            pid = record.get("parent_id")
+            seen: set[str] = set()
+            while pid in missing_mesh_ids and pid not in seen:
+                seen.add(pid)
+                pid = parent_of.get(pid)
+            if pid in missing_mesh_ids:
+                pid = None
+            if "parent_id" in record or pid is not None:
+                record["parent_id"] = pid
+            surviving.append(record)
+        state["mesh_layers"] = surviving
+        contours = [key for key in views.pop("slice_contour_meshes", ()) if key not in missing_mesh_ids]
+        if contours:
+            views["slice_contour_meshes"] = contours
+        recipe = state.get("surface_mapping_recipe")
+        if isinstance(recipe, dict) and recipe.get("mesh_id") in missing_mesh_ids:
+            state.pop("surface_mapping_recipe", None)
+        if "other_surface_mapping_recipes" in state:
+            recipes = [r for r in state.pop("other_surface_mapping_recipes")
+                       if r["mesh_id"] not in missing_mesh_ids]
+            if recipes:
+                state["other_surface_mapping_recipes"] = recipes
+        mesh_tree = views.get("mesh_tree")
+        if isinstance(mesh_tree, dict):
+            mesh_tree["items"] = {
+                key: value
+                for key, value in mesh_tree["items"].items()
+                if key not in missing_mesh_ids
+            }
+            if mesh_tree.get("current") in missing_mesh_ids:
+                mesh_tree["current"] = None
+            if "components" in mesh_tree:
+                mesh_tree["components"] = {
+                    key: value
+                    for key, value in mesh_tree["components"].items()
+                    if key[0] not in missing_mesh_ids
+                }
+                current_component = mesh_tree.get("current_component")
+                if (
+                    current_component is not None
+                    and current_component[0] in missing_mesh_ids
+                ):
+                    mesh_tree["current_component"] = None
+            if "annotations" in mesh_tree:
+                mesh_tree["annotations"] = {
+                    key: value
+                    for key, value in mesh_tree["annotations"].items()
+                    if key[0] not in missing_mesh_ids
+                }
+                if not mesh_tree["annotations"]:
+                    mesh_tree.pop("annotations", None)
+
+    if missing_mesh_ids or missing_texture_roles:
+        for record in state.get("mesh_layers", []):
+            if "texture" in record and (
+                texture_references(record["texture"]) & missing_texture_roles
+            ):
+                record.pop("texture")
+        live_texture_roles: set[str] = set()
+        for record in state.get("mesh_layers", []):
+            if "texture" in record:
+                live_texture_roles.update(texture_references(record["texture"]))
+        for role in list(sources):
+            if texture_asset_role(role) and role not in live_texture_roles:
+                sources.pop(role, None)
+                if isinstance(verified, dict):
+                    verified.pop(role, None)
+
+    for role in missing:
+        sources.pop(role, None)
+        if isinstance(verified, dict):
+            verified.pop(role, None)
+
+    if filters_invalidated and "tractogram" in sources:
+        state["visible_indices"] = set(state["manual_visible_indices"])
+        state["rendered_indices"] = np.empty(0, dtype=np.int64)
+        if hasattr(document, "filters_recomputed"):
+            document.filters_recomputed = True
+
+    if missing & set(SOURCE_FIELDS):
+        views["tree"] = {}
+        views["tree_current"] = None
+
+    return True

@@ -93,7 +93,7 @@ class PolylineImportDialog(QDialog):
         form.addRow("Coordinates:", self.space_combo)
         layout.addLayout(form)
         if self.preview_path is not None:
-            self.metadata_label = QLabel()
+            self.metadata_label = QLabel("Reading coordinate preview…")
             self.metadata_label.setTextFormat(Qt.TextFormat.PlainText)
             self.metadata_label.setWordWrap(True)
             layout.addWidget(self.metadata_label)
@@ -171,20 +171,23 @@ class PolylineImportDialog(QDialog):
         self.space_combo.setEnabled(not locked)
         if locked:
             self.space_combo.setCurrentIndex(self.space_combo.findData("RAS"))
-        self.metadata_label.setText(
-            error
-            or (
-                "TractEdit metadata: RAS, mm; presentation retained."
-                if locked
-                else "Choose RAS or LPS explicitly."
-            )
-        )
+        if error or not rows:
+            message = error or "The preview is empty."
+        elif locked:
+            message = "TractEdit metadata: RAS, mm; presentation retained."
+        else:
+            message = "Choose the coordinate system used by the CSV/TXT files."
+        self.metadata_label.setText(message)
         self._update_ok()
 
     def _update_ok(self) -> None:
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
             self._valid_preview and self.space_combo.currentData() is not None,
         )
+
+    def accept(self) -> None:
+        if self._valid_preview and self.space_combo.currentData() is not None:
+            super().accept()
 
     def options(self) -> dict:
         if self.preview_path is None:

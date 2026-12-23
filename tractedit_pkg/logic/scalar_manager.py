@@ -169,7 +169,7 @@ class ScalarManager:
     def slider_value_changed(self, slider_val: int, sender: Any = None) -> None:
         """
         Slot for when slider value changes.
-        Updates the corresponding spinbox, but does NOT trigger VTK update.
+        Updates the paired spinbox and previews the scalar range.
         """
         mw = self.mw
         src = sender if sender is not None else mw.sender()
@@ -180,18 +180,40 @@ class ScalarManager:
             with signals_blocked(mw.scalar_min_spinbox):
                 mw.scalar_min_spinbox.setValue(float_val)
             # Ensure min slider doesn't cross max slider
-            if slider_val > mw.scalar_max_slider.value():
-                with signals_blocked(mw.scalar_max_slider):
+            if (
+                slider_val > mw.scalar_max_slider.value()
+                or float_val > mw.scalar_max_val
+            ):
+                mw.scalar_max_val = float_val
+                with signals_blocked(mw.scalar_max_slider, mw.scalar_max_spinbox):
                     mw.scalar_max_slider.setValue(slider_val)
+                    mw.scalar_max_spinbox.setValue(float_val)
 
         elif src == mw.scalar_max_slider:
             mw.scalar_max_val = float_val
             with signals_blocked(mw.scalar_max_spinbox):
                 mw.scalar_max_spinbox.setValue(float_val)
             # Ensure max slider doesn't cross min slider
-            if slider_val < mw.scalar_min_slider.value():
-                with signals_blocked(mw.scalar_min_slider):
+            if (
+                slider_val < mw.scalar_min_slider.value()
+                or float_val < mw.scalar_min_val
+            ):
+                mw.scalar_min_val = float_val
+                with signals_blocked(mw.scalar_min_slider, mw.scalar_min_spinbox):
                     mw.scalar_min_slider.setValue(slider_val)
+                    mw.scalar_min_spinbox.setValue(float_val)
+
+        else:
+            return
+
+        is_down = getattr(src, "isSliderDown", None)
+        if callable(is_down) and is_down():
+            if mw.vtk_panel and mw.current_color_mode == ColorMode.SCALAR:
+                mw.vtk_panel.streamlines_manager.update_scalar_range(
+                    mw.scalar_min_val, mw.scalar_max_val
+                )
+        else:
+            self.trigger_vtk_update()
 
     def spinbox_value_changed(self, sender: Any = None) -> None:
         """
@@ -227,7 +249,7 @@ class ScalarManager:
     @batch_render(lambda self: self.mw.vtk_panel)
     def trigger_vtk_update(self) -> None:
         """
-        Validates range and triggers the (slow) VTK actor update.
+        Validates the range and updates the active scalar lookup table.
         Called on slider release or spinbox edit finished.
         """
         mw = self.mw
@@ -243,9 +265,8 @@ class ScalarManager:
         # Update widgets
         self.update_scalar_range_widgets()
 
-        # Trigger Update (force=True: scalar range is not tracked by rebuild guard)
         if mw.vtk_panel and mw.current_color_mode == ColorMode.SCALAR:
-            mw.vtk_panel.update_main_streamlines_actor(force=True)
+            mw.vtk_panel.streamlines_manager.update_scalar_range(min_val, max_val)
             mw.vtk_panel.update_status(
                 f"Scalar range set to: [{min_val:.3f}, {max_val:.3f}]"
             )

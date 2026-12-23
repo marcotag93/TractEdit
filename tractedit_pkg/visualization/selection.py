@@ -575,6 +575,7 @@ class SelectionManager:
                 f"Inverse Sel: Reverted to original "
                 f"{len(current_selection):,} streamlines."
             )
+            mw._update_action_states()
             return
 
         # --- First inversion: save keepers, compute set difference ---
@@ -668,12 +669,19 @@ class SelectionManager:
         # Reuse the cached vtkCellPicker to avoid recreating the internal
         # cell locator on every S press.
         picker = self._cell_picker
-        picker.Pick(
-            display_pos[0],
-            display_pos[1],
-            0,
-            self.panel.render_window.GetRenderers().GetFirstRenderer(),
-        )
+        picker.PickFromListOn()
+        picker.InitializePickList()
+        for actor in (
+            self.panel.streamlines_actor, self.panel.highlight_actor,
+            self.panel.roi_highlight_actor, self.panel.invert_contour_actor,
+        ):
+            if actor is not None and actor.GetVisibility():
+                picker.AddPickList(actor)
+        try:
+            picker.Pick(display_pos[0], display_pos[1], 0, self.panel.scene)
+        finally:
+            picker.InitializePickList()
+            picker.PickFromListOff()
 
         picked_actor = picker.GetActor()
         click_pos_world = picker.GetPickPosition()

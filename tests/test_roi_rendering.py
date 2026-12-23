@@ -81,6 +81,10 @@ def test_roi_slice_actors_share_one_pipeline():
         for actor_key in SLICE_ACTOR_KEYS
     ]
     assert all(algorithm is algorithms[0] for algorithm in algorithms[1:])
+    assert all(
+        panel.roi_slice_actors[key][actor_key].GetMapper().GetNumberOfThreads() == 1
+        for actor_key in SLICE_ACTOR_KEYS
+    )
 
 
 def test_oblique_roi_copies_keep_scanner_ras_and_radiological_matrices():
@@ -160,7 +164,7 @@ def test_initial_roi_color_updates_the_2d_slicer_lookup_table():
         assert np.any(mapped_scalars[:, 3] == 0)
 
 
-def test_drawing_actor_creation_does_not_override_stored_roi_color(monkeypatch):
+def test_drawing_actor_creation_does_not_override_stored_roi_color():
     key = "manual_roi_1"
     stored_color = (1.0, 0.0, 0.0)
     data = np.zeros((7, 8, 9), dtype=np.uint8)
@@ -170,6 +174,7 @@ def test_drawing_actor_creation_does_not_override_stored_roi_color(monkeypatch):
     panel = SimpleNamespace(
         main_window=SimpleNamespace(
             current_drawing_roi=key,
+            anatomical_image_affine=affine,
             roi_layers={key: {"data": data, "affine": affine, "color": stored_color}},
             roi_visibility={key: False},
         ),
@@ -177,27 +182,46 @@ def test_drawing_actor_creation_does_not_override_stored_roi_color(monkeypatch):
         axial_interactor=interactor,
         coronal_interactor=object(),
         sagittal_interactor=object(),
-        axial_scene=object(),
+        axial_scene=Mock(),
+        current_slice_indices={"z": 3},
         drawing_preview_points=[],
         add_roi_layer=Mock(),
         set_roi_layer_color=Mock(),
     )
-    picker = Mock()
-    picker.GetPickPosition.return_value = (1.0, 2.0, 3.0)
-    monkeypatch.setattr(
-        "tractedit_pkg.visualization.drawing.vtk.vtkWorldPointPicker",
-        lambda: picker,
-    )
+    panel.axial_scene.GetWorldPoint.side_effect = [(1, 2, 0, 1), (1, 2, 8, 1)]
     manager = DrawingManager(panel)
     manager._update_drawing_preview = Mock()
 
     manager.handle_draw_on_2d(interactor)
 
+    np.testing.assert_allclose(panel.drawing_preview_points, [[1, 2, 3]])
     panel.add_roi_layer.assert_called_once_with(key, data, affine)
     panel.set_roi_layer_color.assert_not_called()
     assert panel.main_window.roi_layers[key]["color"] == stored_color
 
 
+
+
+def test_freehand_preview_appends_to_the_existing_geometry():
+    scene = Mock()
+    panel = SimpleNamespace(
+        main_window=SimpleNamespace(draw_brush_size=2),
+        preview_line_actor=None,
+        drawing_preview_points=[(1, 2, 3), (2, 3, 3)],
+    )
+    manager = DrawingManager(panel)
+    manager._update_drawing_preview(scene)
+    actor = panel.preview_line_actor
+    data = actor.GetMapper().GetInput()
+    for i in range(3, 8):
+        panel.drawing_preview_points.append((i, i + 1, 3))
+        manager._update_drawing_preview(scene)
+    scene.add.assert_called_once_with(actor)
+    assert actor.GetMapper().GetInput() is data
+    assert data.GetNumberOfLines() == len(panel.drawing_preview_points) - 1
+    np.testing.assert_array_equal(
+        numpy_support.vtk_to_numpy(data.GetPoints().GetData()), panel.drawing_preview_points
+    )
 
 
 def test_roi_update_reuses_slice_actors_and_updates_source_scalars():
@@ -223,17 +247,52 @@ def test_roi_update_reuses_slice_actors_and_updates_source_scalars():
     assert original_actors["axial_3d"]._roi_scalar_buffer.flags.c_contiguous
 
 
-def test_nonbinary_roi_update_rebuilds_value_range_pipeline():
-    data = np.zeros((7, 8, 9), dtype=np.uint8)
-    data[2, 3, 4] = 3
+def test_freehand_preserves_voxels_already_in_the_requested_state():
+    data = np.array([-2, 0, 0.001, 4], dtype=np.float64).reshape(4, 1, 1)
+    panel, _, _ = _make_panel(data)
+    path = np.array([[0, 0, 0], [3, 0, 0]])
+    draw = panel.drawing_manager._rasterize_freehand
+    panel.is_eraser_mode = True
+    assert draw(data, path, data.shape, "axial")
+    np.testing.assert_array_equal(data.ravel(), [-2, 0, 0, 0])
+    assert not draw(data, path, data.shape, "axial")
+    data[2:, 0, 0] = [0.001, 4]
+    panel.is_eraser_mode = False
+    assert draw(data, path, data.shape, "axial")
+    np.testing.assert_array_equal(data.ravel(), [1, 1, 0.001, 4])
+
+
+def test_nonbinary_roi_slices_display_all_positive_voxels():
+    data = np.zeros((7, 8, 9), dtype=np.float64)
+    data[2, 3, 4:7] = [-1, 1e-12, 300]
     panel, key, affine = _make_panel(data)
     panel.add_roi_layer(key, data, affine, render=False)
-    original_actor = panel.roi_slice_actors[key]["axial_3d"]
+    actor = panel.roi_slice_actors[key]["axial_3d"]
+    np.testing.assert_array_equal(actor.resliced_array(), data > 0)
 
-    data[2, 3, 4] = 4
+    data[2, 3, 5] = 0
     panel.update_roi_layer(key, data, affine)
+    assert panel.roi_slice_actors[key]["axial_3d"] is actor
+    np.testing.assert_array_equal(actor.resliced_array(), data > 0)
 
-    assert panel.roi_slice_actors[key]["axial_3d"] is not original_actor
+
+def test_outside_roi_slice_stays_hidden_until_back_in_bounds():
+    data = np.ones((7, 8, 9), dtype=np.uint8)
+    panel, key, affine = _make_panel(data)
+    panel.current_slice_indices["z"] = 10
+    panel.image_extents = {"x": (0, 6), "y": (0, 7), "z": (0, 10)}
+    panel.main_window.roi_layers[key]["T_main_to_roi"] = np.eye(4)
+    panel.add_roi_layer(key, data, affine, render=False)
+    actors = panel.roi_slice_actors[key]
+    assert not actors["axial_2d"].GetVisibility()
+    panel.set_roi_layer_visibility(key, True)
+    assert not actors["axial_3d"].GetVisibility()
+    moved = {"x": False, "y": False, "z": True}
+    for z, visible in ((8, True), (-1, False)):
+        panel.roi_scene_manager.update_slice_extents(moved, 3, 3, z)
+        assert bool(actors["axial_2d"].GetVisibility()) == visible
+        assert bool(actors["axial_3d"].GetVisibility()) == visible
+        assert actors["sagittal_2d"].GetVisibility()
 
 
 def test_empty_roi_skips_contour_creation(monkeypatch):

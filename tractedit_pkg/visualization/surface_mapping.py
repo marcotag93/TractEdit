@@ -236,10 +236,11 @@ class SurfaceMappingPresentation:
             return
         manager = self.panel.main_window.surface_mapping_manager
         pending = getattr(self.panel.main_window, "_loader_thread", None)
-        stale = manager.bundle is self.bundle and not manager.current
+        owner = manager.for_mesh(self.mesh_id)
+        stale = owner is not None and owner.bundle is self.bundle and not owner.current
         replacing = stale and getattr(pending, "is_consuming_result", False)
         if stale and not replacing:
-            manager.invalidate()
+            owner._invalidate_result()
             return
         layer = self.panel.main_window.mesh_layers.get(self.mesh_id)
         if layer is None:

@@ -57,6 +57,21 @@ def _hue_to_rgb(hue: float) -> np.ndarray:
 class ConnectivityOverlayMixin:
     """Overlay operations sharing the connectivity manager owner."""
 
+    def region_bounds(self):
+        mw = self.mw
+        key = (
+            getattr(mw, "_parcellation_data_version", 0),
+            id(mw.parcellation_data),
+            np.asarray(mw.parcellation_affine, dtype=np.float64).tobytes(),
+        )
+        cached = getattr(self, "_region_bounds_cache", None)
+        if cached is None or cached[0] != key:
+            bounds = connectivity.region_contour_bounds(
+                mw.parcellation_data, mw.parcellation_affine
+            )
+            self._region_bounds_cache = key, bounds
+        return self._region_bounds_cache[1]
+
     def is_parcellation_overlay_cache_current(self) -> bool:
         """Return whether cached actors match the current visible data."""
         mw = self.mw
@@ -76,7 +91,9 @@ class ConnectivityOverlayMixin:
         )
 
     @batch_render(lambda self: self.mw.vtk_panel)
-    def create_parcellation_overlay(self, *, interactive: bool = True) -> bool:
+    def create_parcellation_overlay(
+        self, *, interactive: bool = True, previous_contours=None
+    ) -> bool:
         """
         Creates a 3D parcellation overlay with connected regions highlighted.
 
@@ -191,7 +208,9 @@ class ConnectivityOverlayMixin:
             label_colors = {}
             for label in connected_labels:
                 idx = label_to_color_idx[label]
-                label_colors[int(label)] = tuple(color_array[idx].tolist()) + (200,)
+                label_colors[int(label)] = getattr(mw, "custom_atlas_colors", {}).get(
+                    int(label), tuple(color_array[idx].tolist()) + (200,)
+                )
 
             # Store label colors on main window for on-demand actor creation
             mw.parcellation_label_colors = label_colors
@@ -210,32 +229,50 @@ class ConnectivityOverlayMixin:
             mw.parcellation_region_actors = {}  # {label: actor}
             max_regions = min(len(connected_labels), 20)  # Reduced limit for stability
 
-            # Compute all region sizes in ONE pass using bincount
-            all_region_sizes = np.bincount(mw.parcellation_data.ravel())
-
-            # Build region_sizes list from precomputed bincount
-            region_sizes = [
-                (label, all_region_sizes[label] if label < len(all_region_sizes) else 0)
-                for label in connected_labels
-            ]
+            voxels = mw.parcellation_data.ravel()
+            if voxels.size and voxels.min() >= 0 and voxels.max() < min(65536, voxels.size):
+                counts = np.bincount(voxels)
+                region_sizes = [
+                    (label, counts[label] if 0 <= label < counts.size else 0)
+                    for label in connected_labels
+                ]
+            else:
+                labels, counts = np.unique(voxels, return_counts=True)
+                sizes = dict(zip(labels, counts))
+                region_sizes = [(label, sizes.get(label, 0)) for label in connected_labels]
             region_sizes.sort(key=lambda x: x[1], reverse=True)
 
             region_visibility = getattr(mw, "parcellation_region_visibility", {})
             regions = [
                 label for i, (label, size) in enumerate(region_sizes)
-                if size >= 50 and (i < max_regions or region_visibility.get(label))
+                if size > 0 and (i < max_regions or region_visibility.get(label))
             ]
             report_step(
                 3, f"Computing parcellation overlay (Step 4/5: Creating "
                 f"{len(regions)} region contours)..."
             )
 
-            bounds = connectivity.region_contour_bounds(mw.parcellation_data, mw.parcellation_affine) if regions else ()
+            reusable = {}
+            if previous_contours:
+                owner, actors = previous_contours
+                if mw.tractogram_data is not None and owner == self._endpoint_cache_owner():
+                    reusable = {label: actors[label] for label in regions if label in actors}
+                actors.clear()
+            bounds = None
             for label in regions:
                 color = label_colors[int(label)]
                 rgb_color = (color[0] / 255, color[1] / 255, color[2] / 255)
 
                 try:
+                    if label in reusable:
+                        region_actor = reusable[label]
+                        region_actor.GetProperty().SetColor(rgb_color)
+                        region_actor.GetProperty().SetOpacity(0.85)
+                        region_actor.SetVisibility(True)
+                        mw.parcellation_region_actors[int(label)] = region_actor
+                        continue
+                    if bounds is None:
+                        bounds = self.region_bounds()
                     # Create binary mask for this region
                     region_mask, placement = connectivity.region_contour_input(
                         mw.parcellation_data, mw.parcellation_affine, label, bounds,
@@ -597,15 +634,13 @@ class ConnectivityOverlayMixin:
                 )
 
             # Create binary mask for this region
-            bounds = connectivity.region_contour_bounds(mw.parcellation_data, mw.parcellation_affine)
+            bounds = self.region_bounds()
             region_mask, placement = connectivity.region_contour_input(
                 mw.parcellation_data, mw.parcellation_affine, label, bounds,
             )
 
-            # Check region size
-            size = np.sum(region_mask)
-            if size < 50:
-                logger.warning(f"Region {label} is too small ({size} voxels)")
+            if not region_mask.any():
+                logger.warning("Region %s contains no voxels", label)
                 return False
 
             # Create contour actor

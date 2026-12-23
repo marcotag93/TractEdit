@@ -13,6 +13,21 @@ import pytest
 import nibabel as nib
 from nibabel.streamlines import ArraySequence
 
+_SESSION_QAPP = None
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    """Return one process-wide QApplication for Qt tests (imported lazily)."""
+    global _SESSION_QAPP
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    _SESSION_QAPP = app
+    return app
+
 
 @pytest.fixture
 def make_mock_main_window():

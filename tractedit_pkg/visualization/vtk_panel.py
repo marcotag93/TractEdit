@@ -33,6 +33,8 @@ from PyQt6.QtGui import QAction
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 from fury import window, actor
 from ..render_batch import request_render
+from ..utils import signals_blocked
+from ..workers import is_qt_deleted
 from ..data_contracts import (
     MeshComponent,
     MeshComponentStyle,
@@ -56,7 +58,9 @@ from .roi_actors import (
 )
 from .slice_manager import ORTHO_VIEW_SPECS, SliceManager
 from .actors import (
+    ResliceSliceActor,
     apply_slicer_affine,
+    create_reslice_slicer_actor,
     create_slicer_actor,
     create_mesh_actor,
     create_mesh_component_actor,
@@ -92,19 +96,23 @@ class VTKPanel:
         self.main_window: Any = main_window_ref
 
         # Create the main vertical splitter (3D view on top, 2D views on bottom)
-        main_splitter = QSplitter(Qt.Orientation.Vertical)
+        main_splitter = self.main_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.top_splitter = QSplitter(Qt.Orientation.Horizontal)
+        main_splitter.addWidget(self.top_splitter)
+        self.viewport_layout = "Standard"
+        self._standard_sizes = ([700, 300], [1, 1, 1])
 
         # Create the main 3D VTK widget
         self.vtk_widget: QVTKRenderWindowInteractor = QVTKRenderWindowInteractor()
-        main_splitter.addWidget(self.vtk_widget)  # Add to top
+        self.top_splitter.addWidget(self.vtk_widget)
 
         # Create the bottom container for 2D views
-        ortho_container = QWidget()
+        ortho_container = self.ortho_container = QWidget()
         ortho_layout = QHBoxLayout(ortho_container)
         ortho_layout.setContentsMargins(0, 0, 0, 0)
 
         # Create the horizontal splitter for the three 2D views
-        ortho_splitter = QSplitter(Qt.Orientation.Horizontal)
+        ortho_splitter = self.ortho_splitter = QSplitter(Qt.Orientation.Horizontal)
 
         for spec in ORTHO_VIEW_SPECS:
             widget = QVTKRenderWindowInteractor()
@@ -116,7 +124,14 @@ class VTKPanel:
                     view_type=spec.name,
                 )
             )
-            ortho_splitter.addWidget(widget)
+            if spec.name == "axial":
+                self.axial_container = QWidget()
+                axial_layout = QVBoxLayout(self.axial_container)
+                axial_layout.setContentsMargins(0, 0, 0, 0)
+                axial_layout.addWidget(widget)
+                ortho_splitter.addWidget(self.axial_container)
+            else:
+                ortho_splitter.addWidget(widget)
             setattr(self, f"{spec.name}_vtk_widget", widget)
 
         ortho_layout.addWidget(ortho_splitter)
@@ -149,6 +164,10 @@ class VTKPanel:
             self.render_window.GetInteractor()
         )
         style = vtk.vtkInteractorStyleTrackballCamera()
+        style.AddObserver(vtk.vtkCommand.LeftButtonPressEvent, self._press_3d)
+        style.AddObserver(vtk.vtkCommand.CharEvent, self._handle_vtk_char)
+        style.AddObserver(vtk.vtkCommand.MouseWheelForwardEvent, self._wheel_3d)
+        style.AddObserver(vtk.vtkCommand.MouseWheelBackwardEvent, self._wheel_3d)
         self.interactor.SetInteractorStyle(style)
 
         # Orthogonal 2D Scenes (axial, coronal, sagittal)
@@ -169,7 +188,9 @@ class VTKPanel:
             rw_2d.AddRenderer(overlay_renderer)
 
             interactor_2d: vtk.vtkRenderWindowInteractor = rw_2d.GetInteractor()
-            interactor_2d.SetInteractorStyle(CustomInteractorStyle2D(self))
+            style_2d = CustomInteractorStyle2D(self)
+            style_2d.AddObserver(vtk.vtkCommand.CharEvent, self._handle_vtk_char)
+            interactor_2d.SetInteractorStyle(style_2d)
 
             setattr(self, f"{spec.name}_scene", scene_2d)
             setattr(self, f"{spec.name}_render_window", rw_2d)
@@ -185,6 +206,8 @@ class VTKPanel:
         self._mesh_render_settings: Optional[Dict[str, Any]] = None
         self.streamlines_actor: Optional[vtk.vtkActor] = None
         self.odf_actor: Optional[vtk.vtkActor] = None
+        self._odf_slice_overlay = None
+        self._odf_grid_density = "adaptive"
         self.highlight_actor: Optional[vtk.vtkActor] = None
         self.radius_actor: Optional[vtk.vtkActor] = None
         self.current_radius_actor_radius: Optional[float] = None
@@ -306,6 +329,70 @@ class VTKPanel:
         self.scene.reset_camera()
         self._render_all()
 
+    def _press_3d(self, style, event):
+        if (
+            not self.interactor.GetControlKey()
+            or self.interactor.GetAltKey()
+            or self.image_shape_vox is None
+        ):
+            style.OnLeftButtonDown()
+            return
+        picker = vtk.vtkPropPicker()
+        x, y = self.interactor.GetEventPosition()
+        if picker.Pick(x, y, 0, self.scene) and picker.GetProp3D() is not None:
+            self.slice_manager.set_slices_from_ras(picker.GetPickPosition())
+
+    def set_viewport_layout(self, layout: str) -> None:
+        if self.viewport_layout == layout:
+            return
+        if self.viewport_layout == "Standard":
+            self._standard_sizes = (self.main_splitter.sizes(), self.ortho_splitter.sizes())
+        grid = layout == "2 × 2"
+        if grid:
+            self.top_splitter.addWidget(self.axial_container)
+        elif self.viewport_layout == "2 × 2":
+            self.ortho_splitter.insertWidget(0, self.axial_container)
+        self.viewport_layout = layout
+        multiple = grid or layout == "Standard"
+        self.top_splitter.setVisible(multiple or layout == "3D")
+        self.ortho_container.setVisible(layout != "3D")
+        for spec in ORTHO_VIEW_SPECS:
+            widget = (self.axial_container if spec.name == "axial"
+                      else getattr(self, f"{spec.name}_vtk_widget"))
+            widget.setVisible(multiple or layout == spec.name)
+        if grid:
+            self.top_splitter.setSizes([1, 1])
+            self.ortho_splitter.setSizes([1, 1])
+            self.main_splitter.setSizes([1, 1])
+        elif layout == "Standard":
+            main, ortho = self._standard_sizes
+            self.main_splitter.setSizes(main if any(main) else [700, 300])
+            self.ortho_splitter.setSizes(ortho if any(ortho) else [1, 1, 1])
+        self._render_all()
+
+    def set_camera_direction(self, direction) -> None:
+        camera = self.scene.GetActiveCamera()
+        focus = np.asarray(camera.GetFocalPoint())
+        camera.SetPosition(*(focus + camera.GetDistance() * np.asarray(direction)))
+        camera.SetViewUp(*((0, 1, 0) if direction[2] else (0, 0, 1)))
+        self.scene.ResetCameraClippingRange()
+        request_render(self, self.render_window)
+
+    def set_parallel_projection(self, parallel: bool) -> None:
+        camera = self.scene.GetActiveCamera()
+        if bool(camera.GetParallelProjection()) == parallel:
+            return
+        tangent = np.tan(np.deg2rad(camera.GetViewAngle() / 2))
+        if parallel:
+            camera.SetParallelScale(camera.GetDistance() * tangent)
+        else:
+            distance = camera.GetParallelScale() / tangent
+            camera.SetPosition(*(np.asarray(camera.GetFocalPoint())
+                                 - distance * np.asarray(camera.GetDirectionOfProjection())))
+        camera.SetParallelProjection(parallel)
+        self.scene.ResetCameraClippingRange()
+        request_render(self, self.render_window)
+
     @property
     def mesh_scene_manager(self) -> MeshSceneManager:
         manager = self.__dict__.get("_mesh_scene_manager")
@@ -387,14 +474,18 @@ class VTKPanel:
         return interactor is not None and interactor.GetInitialized()
 
     def _render_all(self) -> None:
-        """Renders all four VTK windows if they are initialized."""
+        """Render the initialized windows in the current layout."""
         try:
-            windows = (
-                self.render_window,
-                *(
-                    getattr(self, f"{spec.name}_render_window")
-                    for spec in ORTHO_VIEW_SPECS
-                ),
+            if getattr(self, "_odf_slice_overlay", None) is not None:
+                self._odf_slice_overlay.schedule()
+            if self.mesh_scene_manager.slice_contours:
+                self.mesh_scene_manager.sync_slice_contours()
+            layout = getattr(self, "viewport_layout", "Standard")
+            multiple = layout in ("Standard", "2 × 2")
+            windows = [self.render_window] if multiple or layout == "3D" else []
+            windows.extend(
+                getattr(self, f"{spec.name}_render_window")
+                for spec in ORTHO_VIEW_SPECS if multiple or layout == spec.name
             )
             for rw in windows:
                 if self._is_render_window_ready(rw):
@@ -405,11 +496,79 @@ class VTKPanel:
     # Fast Render Mode Methods
     def _on_interaction_start(self, obj: vtk.vtkObject, event: str) -> None:
         """Called when user starts rotating/panning/zooming the 3D view."""
+        hover = getattr(getattr(self, "main_window", None), "scene_hover_controller", None)
+        if hover is not None:
+            hover.clear_hover(render=False)
         self._mesh_interaction_state = self.interactor.GetInteractorStyle().GetState()
         timer = getattr(self, "_mesh_interaction_timer", None)
         if timer is not None:
             timer.stop()
         self._enable_fast_render()
+
+    def _wheel_3d(self, style, event: str) -> None:
+        """Apply single-render wheel dolly without VTK StopState duplicate frames."""
+        hover = getattr(getattr(self, "main_window", None), "scene_hover_controller", None)
+        if hover is not None:
+            hover.clear_hover(render=False)
+        interactor = self.interactor
+        if interactor is None:
+            return
+        x, y = interactor.GetEventPosition()
+        style.FindPokedRenderer(x, y)
+        renderer = style.GetCurrentRenderer()
+        if renderer is None:
+            return
+
+        active_drag = style.GetState() != vtk.VTKIS_NONE
+        debounce = False
+        if not active_drag:
+            timer = getattr(self, "_mesh_interaction_timer", None)
+            if timer is not None:
+                timer.stop()
+            surface = any(
+                mesh_actor.GetVisibility() and mesh_actor.GetProperty().GetOpacity() > 0.0
+                for mesh_actor in self.mesh_actors.values()
+            )
+            has_preview = any(
+                getattr(overlay, "_mesh_interaction_mapper", None) is not None
+                and overlay.GetVisibility()
+                for components in getattr(self, "_mesh_component_actors", {}).values()
+                for overlay in components.values()
+            )
+            debounce = surface or has_preview
+            if debounce:
+                self._mesh_interaction_state = vtk.VTKIS_DOLLY
+                self._enable_fast_render(prewarm=False)
+            elif self._is_interacting:
+                self._disable_fast_render(render=False)
+
+        camera = renderer.GetActiveCamera()
+        sign = 1.0 if event == "MouseWheelForwardEvent" else -1.0
+        factor = 1.1 ** (
+            style.GetMotionFactor() * 0.2 * sign * style.GetMouseWheelMotionFactor()
+        )
+        if camera.GetParallelProjection():
+            camera.SetParallelScale(camera.GetParallelScale() / factor)
+        else:
+            camera.Dolly(factor)
+            if style.GetAutoAdjustCameraClippingRange():
+                renderer.ResetCameraClippingRange()
+        if interactor.GetLightFollowCamera():
+            renderer.UpdateLightsGeometryToFollowCamera()
+        if interactor.GetEnabled() and interactor.GetEnableRender():
+            interactor.Render()
+        if debounce:
+            self._start_mesh_interaction_timer()
+
+    def _start_mesh_interaction_timer(self) -> None:
+        timer = getattr(self, "_mesh_interaction_timer", None)
+        if timer is None:
+            timer = self._mesh_interaction_timer = QTimer(self.main_window)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._disable_fast_render)
+        # Keep wheel notches in one interaction instead of rendering full
+        # detail during the short pauses between them.
+        timer.start(350)
 
     def _on_interaction_end(self, obj: vtk.vtkObject, event: str) -> None:
         """Called when user stops interacting with the 3D view."""
@@ -420,14 +579,7 @@ class VTKPanel:
         )
         state = getattr(self, "_mesh_interaction_state", None)
         if preview or (surface and state == vtk.VTKIS_DOLLY):
-            timer = getattr(self, "_mesh_interaction_timer", None)
-            if timer is None:
-                timer = self._mesh_interaction_timer = QTimer(self.main_window)
-                timer.setSingleShot(True)
-                timer.timeout.connect(self._disable_fast_render)
-            # Keep wheel notches in one interaction instead of rendering full
-            # detail during the short pauses between them.
-            timer.start(350)
+            self._start_mesh_interaction_timer()
         else:
             # StopState renders through the interactor after this callback returns.
             native_render = (
@@ -528,7 +680,7 @@ class VTKPanel:
                         previous.ReleaseGraphicsResources(self.render_window)
                     previous.RemoveAllInputs()
 
-    def _enable_fast_render(self) -> None:
+    def _enable_fast_render(self, *, prewarm: bool = True) -> None:
         """Enables fast render mode for smoother interaction."""
         if self._is_interacting:
             return
@@ -546,10 +698,11 @@ class VTKPanel:
 
         if self.render_window:
             self._set_interaction_multisamples(0)
-            try:
-                self.render_window.Render()
-            except RuntimeError:
-                logger.debug("VTK render failed during GPU pre-warm.")
+            if prewarm:
+                try:
+                    self.render_window.Render()
+                except RuntimeError:
+                    logger.debug("VTK render failed during GPU pre-warm.")
 
     def _disable_fast_render(self, *, render: bool = True) -> None:
         """Restores full quality rendering after interaction stops."""
@@ -575,6 +728,35 @@ class VTKPanel:
         if render and self._is_render_window_ready(self.render_window):
             self.render_window.Render()
 
+    def set_odf_grid_density(self, mode: str) -> None:
+        from .odf_slice import _GRID_INTERVALS
+
+        if mode not in _GRID_INTERVALS:
+            raise ValueError(f"Unsupported 2D ODF grid density: {mode!r}")
+        if self._odf_grid_density != mode:
+            self._odf_grid_density = mode
+            menu = getattr(self.main_window, "odf_grid_menu", None)
+            if menu is not None and not is_qt_deleted(menu):
+                for action in menu.actions():
+                    should_check = action.data() == mode
+                    if action.isChecked() != should_check:
+                        with signals_blocked(action):
+                            action.setChecked(should_check)
+            if self._odf_slice_overlay is not None:
+                self.set_odf_slice_overlay(True)
+
+    def set_odf_slice_overlay(self, enabled: bool) -> None:
+        if self._odf_slice_overlay is not None:
+            self._odf_slice_overlay.clear(render=True)
+            if not is_qt_deleted(self._odf_slice_overlay.timer):
+                self._odf_slice_overlay.timer.deleteLater()
+            self._odf_slice_overlay = None
+        if enabled:
+            from .odf_slice import ODFSliceOverlay
+
+            self._odf_slice_overlay = ODFSliceOverlay(self, self._odf_grid_density)
+            self._odf_slice_overlay.schedule()
+
     def update_odf_actor(
         self,
         odf_amplitudes: np.ndarray,
@@ -591,11 +773,11 @@ class VTKPanel:
             self.odf_actor = None
 
         if odf_amplitudes is None:
-            self.render_window.Render()
+            request_render(self, self.render_window)
             return
 
         try:
-            self.odf_actor = actor.odf_slicer(
+            odf_actor = actor.odf_slicer(
                 odf_amplitudes,
                 sphere=sphere,
                 affine=affine,
@@ -603,17 +785,25 @@ class VTKPanel:
                 norm=True,
                 global_cm=False,
             )
-            if extent is not None:
-                self.odf_actor.display_extent(*extent)
+            shape = getattr(odf_amplitudes, "shape", ())
+            initial_extent = (
+                (0, shape[0] - 1, 0, shape[1] - 1, shape[2] // 2, shape[2] // 2)
+                if len(shape) >= 3
+                else None
+            )
+            if extent is not None and tuple(extent) != initial_extent:
+                odf_actor.display_extent(*extent)
 
             # Mark geometry as static so VTK can reuse GPU buffers.
-            self.odf_actor.GetMapper().StaticOn()
-            self.scene.add(self.odf_actor)
+            odf_actor.GetMapper().StaticOn()
+            self.scene.add(odf_actor)
+            self.odf_actor = odf_actor
 
             self.update_status("ODF Glyphs updated.", render=False)
             request_render(self, self.render_window)
 
         except (RuntimeError, ValueError, AttributeError) as e:
+            self.odf_actor = None
             logger.error(f"Error creating ODF actor: {e}", exc_info=True)
             self.update_status("Error creating ODF actor.")
 
@@ -660,7 +850,8 @@ class VTKPanel:
             self._slice_stacks_2d[view] = stack
             getattr(self, f"{view}_scene").add(stack)
         slice_actor.GetProperty().SetLayerNumber(layer)
-        slice_actor.ForceOpaqueOn()
+        if hasattr(slice_actor, "ForceOpaqueOn"):
+            slice_actor.ForceOpaqueOn()
         stack.AddImage(slice_actor)
         self._update_stack_active_layer(stack)
 
@@ -1079,6 +1270,8 @@ class VTKPanel:
     # Create/Update Crosshairs
     def _create_or_update_crosshairs(self) -> None:
         """Creates or updates the 2D crosshair actors based on current slice indices."""
+        if self.streamlines_manager.slab_axis is not None:
+            self.streamlines_manager.update_slab()
         self.scene_manager.create_or_update_crosshairs()
 
     # Slice Navigation Delegates
@@ -1115,8 +1308,11 @@ class VTKPanel:
                 self.status_text_actor.SetInput, self.status_text_actor.GetInput()
             )
 
-        presentation = self.main_window.surface_mapping_manager.presentation
-        if presentation is not None:
+        mapping = self.main_window.surface_mapping_manager
+        for owner in (mapping, *mapping.other_meshes.values()):
+            presentation = owner.presentation
+            if presentation is None:
+                continue
             rollback.callback(presentation.sync)
             rollback.callback(setattr, presentation, "visible", presentation.visible)
             presentation.visible = False
@@ -1165,6 +1361,9 @@ class VTKPanel:
         if not self.main_window.tractogram_data:
             self.update_status("Save shortcut (Ctrl+S): No streamlines loaded to save.")
             return
+        save_action = getattr(self.main_window, "save_file_action", None)
+        if save_action is not None and not save_action.isEnabled():
+            return
         self.update_radius_actor(visible=False)
         try:
             self.main_window._trigger_save_streamlines()
@@ -1205,6 +1404,21 @@ class VTKPanel:
             voxel_to_world, voxel_min, voxel_max, check_all
         )
 
+    @staticmethod
+    def _handle_vtk_char(style, _event) -> None:
+        interactor = style.GetInteractor()
+        if interactor is None:
+            return
+        blocked = {"1", "2", "3", "4", "w", "a", "j", "p", "e", "q", "s"}
+        if isinstance(style, vtk.vtkInteractorStyleImage):
+            blocked = blocked | {"f", "x", "y", "z"}
+        keys = (
+            (interactor.GetKeySym() or "").lower(),
+            (interactor.GetKeyCode() or "").lower(),
+        )
+        if not any(key in blocked for key in keys):
+            style.OnChar()
+
     def key_press_callback(self, obj: vtk.vtkObject, event_id: str) -> None:
         """Handles key press events forwarded from the VTK interactor."""
         if not self.scene or not self.main_window:
@@ -1217,12 +1431,21 @@ class VTKPanel:
         key = key_sym.lower() if key_sym and isinstance(key_sym, str) else ""
         ctrl = interactor.GetControlKey() == 1
         shift = interactor.GetShiftKey() == 1
+        alt = (interactor.GetAltKey() == 1) or bool(
+            QApplication.keyboardModifiers() & Qt.KeyboardModifier.AltModifier
+        )
 
         handler_key = (key, ctrl, shift)
 
+        if key == "s" and ctrl and alt and not shift:
+            quick_action = getattr(self.main_window, "quick_save_session_action", None)
+            if quick_action is None or quick_action.isEnabled():
+                self.main_window._quick_save_session()
+            return
+
         # Block VTK's default number key behaviors (e.g., '3' toggles stereo mode)
         vtk_blocked_keys = {"1", "2", "3", "4"}
-        if key in vtk_blocked_keys and not ctrl and not shift:
+        if key in vtk_blocked_keys and not ctrl and not shift and not alt:
             interactor.SetKeyCode(chr(0))
             return
 
@@ -1231,10 +1454,10 @@ class VTKPanel:
             ("z", True, False): self.main_window._perform_undo,
             ("y", True, False): self.main_window._perform_redo,
             ("z", True, True): self.main_window._perform_redo,
-            ("escape", False, False): self.main_window.state_manager.hide_sphere,
+            ("escape", False, False): lambda: self.main_window.drawing_modes_manager.handle_escape(),
             ("s", True, False): self._handle_save_shortcut,
         }
-        if handler_key in non_data_handlers:
+        if not alt and handler_key in non_data_handlers:
             non_data_handlers[handler_key]()
             return
 
@@ -1250,7 +1473,7 @@ class VTKPanel:
                 ("right", False, False): ("x", -1),
                 ("left", False, False): ("x", 1),
             }
-            if handler_key in slice_nav_handlers:
+            if not alt and handler_key in slice_nav_handlers:
                 axis, direction = slice_nav_handlers[handler_key]
                 self.move_slice(axis, direction)
                 return
@@ -1267,19 +1490,20 @@ class VTKPanel:
 
         streamlines_loaded = bool(self.main_window.tractogram_data)
         if not streamlines_loaded:
-            if key in streamline_keys_for_status:
+            if not alt and key in streamline_keys_for_status:
                 self.update_status(
                     f"Action ('{key}') requires streamlines. Load a trk/tck file first."
                 )
             return
 
-        if key in streamline_data_handlers and not ctrl and not shift:
+        if key in streamline_data_handlers and not ctrl and not shift and not alt:
             streamline_data_handlers[key]()
             interactor.SetKeyCode(chr(0))
             return
 
-        if key == "s" and not ctrl:
-            self.selection_manager.handle_streamline_selection(deselect=shift)
+        if key == "s" and not ctrl and not alt:
+            if interactor is self.interactor:
+                self.selection_manager.handle_streamline_selection(deselect=shift)
             interactor.SetKeyCode(chr(0))
             return
 
@@ -1384,6 +1608,11 @@ class VTKPanel:
         QApplication.processEvents()
 
         original_background = self.scene.GetBackground()
+        cube = (
+            self.orientation_widget.GetOrientationMarker()
+            if self.orientation_widget else None
+        )
+        cube_visibility = cube.GetVisibility() if cube else 0
         original_status_visibility = (
             self.status_text_actor.GetVisibility() if self.status_text_actor else 0
         )
@@ -1398,8 +1627,17 @@ class VTKPanel:
         original_radius_actor_visibility = (
             self.radius_actor.GetVisibility() if self.radius_actor else 0
         )
+        hover = getattr(getattr(self, "main_window", None), "scene_hover_controller", None)
+        if hover is not None:
+            hover.clear_hover(render=False)
+        hover_highlights = [
+            (act, act.GetVisibility())
+            for act in (hover.highlight_actors() if hover is not None else ())
+        ]
 
         try:
+            if cube:
+                cube.SetVisibility(0)
             if self.status_text_actor:
                 self.status_text_actor.SetVisibility(0)
             if self.instruction_text_actor:
@@ -1408,6 +1646,8 @@ class VTKPanel:
                 self.axes_actor.SetVisibility(0)
             if self.radius_actor:
                 self.radius_actor.SetVisibility(0)
+            for act, _ in hover_highlights:
+                act.SetVisibility(0)
 
             self.scene.background((0.0, 0.0, 0.0))
             self.render_window.Render()
@@ -1415,7 +1655,7 @@ class VTKPanel:
             window_to_image_filter = vtk.vtkWindowToImageFilter()
             window_to_image_filter.SetInput(self.render_window)
             window_to_image_filter.SetInputBufferTypeToRGB()
-            window_to_image_filter.ReadFrontBufferOff()
+            window_to_image_filter.ReadFrontBufferOn()
             window_to_image_filter.ShouldRerenderOff()
             window_to_image_filter.Update()
 
@@ -1453,6 +1693,8 @@ class VTKPanel:
             QMessageBox.critical(self.main_window, "Screenshot Error", error_msg)
             self.update_status("Error saving screenshot.", render=False)
         finally:
+            if cube:
+                cube.SetVisibility(cube_visibility)
             if original_background:
                 self.scene.background(original_background)
             if self.status_text_actor:
@@ -1465,12 +1707,19 @@ class VTKPanel:
                 self.axes_actor.SetVisibility(original_axes_visibility)
             if self.radius_actor:
                 self.radius_actor.SetVisibility(original_radius_actor_visibility)
+            for act, vis in hover_highlights:
+                act.SetVisibility(vis)
 
             if self._is_render_window_ready(self.render_window):
                 request_render(self, self.render_window)
 
     def cleanup(self) -> None:
         """Safely cleans up VTK resources for all 4 views."""
+        if getattr(self, "_odf_slice_overlay", None) is not None:
+            self._odf_slice_overlay.clear()
+            if not is_qt_deleted(self._odf_slice_overlay.timer):
+                self._odf_slice_overlay.timer.deleteLater()
+            self._odf_slice_overlay = None
         timer = getattr(self, "_mesh_interaction_timer", None)
         if timer is not None:
             timer.stop()

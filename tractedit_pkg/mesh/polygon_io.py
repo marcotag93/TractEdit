@@ -8,6 +8,7 @@ from scipy.spatial import cKDTree
 import vtk
 from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray, vtk_to_numpy
 
+from ..locale_guard import c_numeric_locale
 from ..transactional_io import staged_output_set
 
 SUPPORTED_POLYGON_EXTENSIONS = (".vtp", ".obj")
@@ -210,7 +211,9 @@ def write_pair(paths, surface, region, layer, check=None, *, protected_paths=())
             writer = vtk.vtkXMLPolyDataWriter()
             writer.SetFileName(str(staged[path]))
             writer.SetInputData(data)
-            if not writer.Write() or writer.GetErrorCode():
+            with c_numeric_locale():
+                wrote = writer.Write()
+            if not wrote or writer.GetErrorCode():
                 raise OSError(f"Could not write {path.name}")
         if check:
             check()

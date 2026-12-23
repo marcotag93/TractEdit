@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     )
 
 
-ALGORITHM_VERSION = "surface-mapping-v2"
+ALGORITHM_VERSION = "surface-mapping-v3"
 QUERY_CHUNK_ITEMS = 4096
 _GEOMETRY_CHUNK = 65_536
 SurfaceMappingMode = Literal["endpoint_proximity", "surface_intersections", "both"]
@@ -428,11 +428,12 @@ def _nonplanar_polygons(
 
 
 def _topology_counts(triangles: np.ndarray) -> tuple[int, int, int]:
-    edges = np.concatenate(
-        (triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]])
-    )
-    edges.sort(axis=1)
-    _, counts = np.unique(edges, axis=0, return_counts=True)
+    base = int(triangles.max()) + 1
+    edges = np.empty((3, len(triangles)), dtype=np.int64)
+    for i in range(3):
+        a, b = triangles[:, i], triangles[:, (i + 1) % 3]
+        edges[i] = np.minimum(a, b) * base + np.maximum(a, b)
+    _, counts = np.unique(edges, return_counts=True)
     unique_faces = np.unique(np.sort(triangles, axis=1), axis=0)
     return (
         int(np.count_nonzero(counts == 1)),
@@ -450,7 +451,7 @@ def mapping_source(layer, cancel_check):
 
     from hashlib import sha256
     from vtkmodules.util.numpy_support import (
-        numpy_to_vtk, numpy_to_vtkIdTypeArray, vtk_to_numpy,
+        numpy_to_vtk, numpy_to_vtkIdTypeArray,
     )
     from vtkmodules.vtkCommonCore import vtkPoints
     from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
@@ -469,7 +470,6 @@ def mapping_source(layer, cancel_check):
     verify_obj_faces(mesh, vertices, offsets, indices, check)
     if mesh.GetNumberOfCells() != mesh.GetNumberOfPolys():
         raise SurfaceGeometryError("Cannot verify non-polygon OBJ cell correspondence")
-    vertices = vertices.astype(vtk_to_numpy(mesh.GetPoints().GetData()).dtype, copy=False)
     points, polygons = vtkPoints(), vtkCellArray()
     points.SetData(numpy_to_vtk(vertices))
     polygons.SetData(numpy_to_vtkIdTypeArray(offsets), numpy_to_vtkIdTypeArray(indices))
@@ -540,44 +540,49 @@ def prepare_surface_geometry(
         _check_cancel(cancel_check)
         _validate_cells(cells, count, minimum)
     nonplanar = _nonplanar_polygons(points, source.GetPolys(), epsilon, cancel_check)
-    private = vtkPolyData()
     vertices = vtkPoints()
     vertices.SetData(numpy_to_vtk(points, deep=True))
-    private.SetPoints(vertices)
-    for setter, cells in (
-        (private.SetPolys, source.GetPolys()),
-        (private.SetStrips, source.GetStrips()),
-    ):
-        owned = vtkCellArray()
-        owned.DeepCopy(cells)
-        setter(owned)
     first = source.GetNumberOfVerts() + source.GetNumberOfLines()
     source_ids = np.arange(first, source.GetNumberOfCells(), dtype=np.int64)
-    array = numpy_to_vtkIdTypeArray(source_ids, deep=True)
-    array.SetName("source_cell_id")
-    private.GetCellData().AddArray(array)
-    triangulate = vtkTriangleFilter()
-    triangulate.SetInputData(private)
-    triangulate.PassVertsOff()
-    triangulate.PassLinesOff()
-    if cancel_check is not None:
-        triangulate.AddObserver(
-            "ProgressEvent",
-            lambda caller, event: (
-                caller.SetAbortExecute(True) if cancel_check() else None
-            ),
-        )
     if progress:
         progress("triangulation")
-    triangulate.Update()
-    _check_cancel(cancel_check)
+    polys = source.GetPolys()
+    if not source.GetNumberOfStrips() and polys.IsHomogeneous() == 3:
+        cells = vtk_to_numpy(polys.GetConnectivityArray()).reshape(-1, 3)
+        owners = source_ids
+    else:
+        private = vtkPolyData()
+        private.SetPoints(vertices)
+        for setter, cells in (
+            (private.SetPolys, source.GetPolys()),
+            (private.SetStrips, source.GetStrips()),
+        ):
+            owned = vtkCellArray()
+            owned.DeepCopy(cells)
+            setter(owned)
+        array = numpy_to_vtkIdTypeArray(source_ids, deep=True)
+        array.SetName("source_cell_id")
+        private.GetCellData().AddArray(array)
+        triangulate = vtkTriangleFilter()
+        triangulate.SetInputData(private)
+        triangulate.PassVertsOff()
+        triangulate.PassLinesOff()
+        if cancel_check is not None:
+            triangulate.AddObserver(
+                "ProgressEvent",
+                lambda caller, event: (
+                    caller.SetAbortExecute(True) if cancel_check() else None
+                ),
+            )
+        triangulate.Update()
+        _check_cancel(cancel_check)
+        output = triangulate.GetOutput()
+        cells = vtk_to_numpy(output.GetPolys().GetConnectivityArray()).reshape(-1, 3)
+        if not len(cells):
+            raise SurfaceGeometryError("Triangulation produced no surface triangles")
+        owners = vtk_to_numpy(output.GetCellData().GetArray("source_cell_id"))
     if progress:
         progress("geometry_validation")
-    output = triangulate.GetOutput()
-    cells = vtk_to_numpy(output.GetPolys().GetConnectivityArray()).reshape(-1, 3)
-    if not len(cells):
-        raise SurfaceGeometryError("Triangulation produced no surface triangles")
-    owners = vtk_to_numpy(output.GetCellData().GetArray("source_cell_id"))
     valid = np.empty(len(cells), dtype=bool)
     normals = np.empty((len(cells), 3), dtype=np.float64)
     areas = np.empty(len(cells), dtype=np.float64)
@@ -611,9 +616,9 @@ def prepare_surface_geometry(
     triangle_ids = np.flatnonzero(valid)
     cell_ids = np.array(owners[valid], dtype=np.int64, copy=True)
     normals, areas, tolerances = normals[valid], areas[valid], tolerances[valid]
-    vertex_areas = np.zeros(count, dtype=np.float64)
-    for corner in range(3):
-        np.add.at(vertex_areas, triangles[:, corner], areas / 3)
+    vertex_areas = np.bincount(
+        triangles.T.ravel(), weights=np.tile(areas / 3, 3), minlength=count
+    )
     _check_cancel(cancel_check)
     boundary, nonmanifold, duplicates = _topology_counts(triangles)
     diagnostics = SurfaceGeometryDiagnostics(

@@ -366,7 +366,7 @@ def _embed_cached_bboxes(
         )
 
 
-def _extract_visible_bboxes(main_window: Any) -> Optional[np.ndarray]:
+def _extract_visible_bboxes(main_window: Any, indices=None) -> Optional[np.ndarray]:
     """
     Extract bounding boxes for the currently visible streamlines.
 
@@ -379,8 +379,10 @@ def _extract_visible_bboxes(main_window: Any) -> Optional[np.ndarray]:
     Returns:
         Bounding boxes array or ``None``.
     """
-    if main_window.streamline_bboxes is None or not main_window.visible_indices:
+    if indices is None:
+        indices = main_window.visible_indices
+    if main_window.streamline_bboxes is None or not indices:
         return None
 
-    indices = sorted(main_window.visible_indices)
+    indices = sorted(indices)
     return main_window.streamline_bboxes[indices]

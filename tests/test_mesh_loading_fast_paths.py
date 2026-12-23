@@ -268,3 +268,64 @@ def test_texture_presentation_single_and_multimaterial_triangles_and_quads(tmp_p
     part_cells = [part.source_cells.tolist() for part in presentation.parts]
     assert part_cells == [[1], [2]]
     presentation.release(None)
+
+
+def test_ascii_ply_load_preserves_fractional_coordinates_under_comma_locale(tmp_path):
+    import locale
+    import pytest
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    previous = locale.setlocale(locale.LC_NUMERIC, None)
+    active = None
+    for candidate in (
+        "it_IT.UTF-8",
+        "it_IT",
+        "de_DE.UTF-8",
+        "fr_FR.UTF-8",
+        "Italian_Italy.1252",
+        "Italian",
+    ):
+        try:
+            chosen = locale.setlocale(locale.LC_NUMERIC, candidate)
+        except locale.Error:
+            continue
+        if locale.localeconv().get("decimal_point") == ",":
+            active = chosen
+            break
+    if active is None:
+        locale.setlocale(locale.LC_NUMERIC, previous)
+        pytest.skip("No comma-decimal LC_NUMERIC locale available on host")
+
+    try:
+        expected = np.array(
+            [
+                [-31.25, -12.5, 8.5],
+                [1.25, 2.5, 3.75],
+                [0.5, -0.25, 4.125],
+            ],
+            dtype=np.float32,
+        )
+        ply_path = tmp_path / "fractional_ascii.ply"
+        ply_path.write_text(
+            "ply\n"
+            "format ascii 1.0\n"
+            "comment SPACE=RAS\n"
+            "element vertex 3\n"
+            "property float x\n"
+            "property float y\n"
+            "property float z\n"
+            "element face 1\n"
+            "property list uchar int vertex_indices\n"
+            "end_header\n"
+            "-31.25 -12.5 8.5\n"
+            "1.25 2.5 3.75\n"
+            "0.5 -0.25 4.125\n"
+            "3 0 1 2\n",
+            encoding="ascii",
+        )
+        loaded = mesh_io.load_mesh(ply_path)
+        actual = vtk_to_numpy(loaded["polydata"].GetPoints().GetData())
+        np.testing.assert_array_equal(actual, expected)
+        assert locale.setlocale(locale.LC_NUMERIC, None) == active
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, previous)

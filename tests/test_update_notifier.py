@@ -12,7 +12,7 @@ from PyQt6.QtNetwork import (
     QNetworkRequest,
     QTcpServer,
 )
-from PyQt6.QtWidgets import QApplication, QMainWindow
+from PyQt6.QtWidgets import QMainWindow
 
 from tractedit_pkg.ui import update_notifier as updates
 
@@ -60,8 +60,8 @@ class Reply(QObject):
 
 
 @pytest.fixture(scope="module")
-def app():
-    return QApplication.instance() or QApplication([])
+def app(qapp):
+    return qapp
 
 
 @pytest.fixture
@@ -225,14 +225,17 @@ def test_new_release_ignore_and_manual_override(notifier, monkeypatch):
     controller.check(manual=True)
     reply.complete(release())
     assert controller.release_action.isVisible()
-    assert "3.10.0" in messages[-1]
+    assert controller._dialog is not None
+    assert "3.10.0" in controller._dialog.header_label.text()
+    assert not controller._dialog.open_release_button.isHidden()
+    assert controller._dialog.download_button.isHidden()
     urls = []
     monkeypatch.setattr(
         updates.QDesktopServices,
         "openUrl",
         lambda url: urls.append(url.toString()) or True,
     )
-    controller._open_release()
+    controller._dialog.open_release_button.click()
     assert urls == [f"{updates.RELEASES_URL}/tag/v3.10.0"]
     controller._ignore_version()
     assert controller.release_action.isVisible()
@@ -245,7 +248,8 @@ def test_new_release_ignore_and_manual_override(notifier, monkeypatch):
     controller.check(manual=True)
     reply.complete(release())
     assert controller.release_action.isVisible()
-    assert "3.10.0" in messages[-1]
+    assert "3.10.0" in controller._dialog.header_label.text()
+    assert not controller._dialog.isHidden()
 
 
 @pytest.mark.parametrize("manual", [False, True])
@@ -309,3 +313,402 @@ def test_invalid_or_unpublished_releases_are_rejected(change, monkeypatch):
     payload.update(change)
     with pytest.raises(ValueError):
         updates._release_tag(payload)
+
+
+def _wait_for(app, predicate, timeout_ms=4000):
+    loop = QEventLoop()
+    timer = QTimer()
+    timer.setInterval(15)
+    elapsed = [0]
+
+    def tick():
+        elapsed[0] += 15
+        if predicate() or elapsed[0] >= timeout_ms:
+            timer.stop()
+            loop.quit()
+
+    timer.timeout.connect(tick)
+    timer.start()
+    if not predicate():
+        loop.exec()
+    app.processEvents()
+    assert predicate()
+
+
+def _start_local_update_server(parent, routes):
+    server = QTcpServer(parent)
+    assert server.listen(QHostAddress.SpecialAddress.LocalHost, 0)
+
+    def accept():
+        while server.hasPendingConnections():
+            conn = server.nextPendingConnection()
+            if conn is None:
+                break
+            _bind_connection(conn)
+
+    def _bind_connection(conn):
+        buf = bytearray()
+
+        def respond():
+            buf.extend(bytes(conn.readAll()))
+            if b"\r\n\r\n" not in buf:
+                return
+            conn.readyRead.disconnect(respond)
+            first_line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
+            parts = first_line.split(" ")
+            path = parts[1] if len(parts) > 1 else "/"
+            entry = routes.get(path)
+            if callable(entry):
+                entry(conn)
+                return
+            if entry is None:
+                body = b"not found"
+                conn.write(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n"
+                    b"Connection: close\r\n\r\n" + body
+                )
+                conn.disconnectFromHost()
+                return
+            status, headers, body = entry
+            header_lines = [f"HTTP/1.1 {status} OK"]
+            for key, val in headers.items():
+                header_lines.append(f"{key}: {val}")
+            header_lines.append(f"Content-Length: {len(body)}")
+            header_lines.append("Connection: close")
+            raw = ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii") + body
+            conn.write(raw)
+            conn.flush()
+            conn.disconnected.connect(conn.deleteLater)
+            conn.disconnectFromHost()
+
+        conn.readyRead.connect(respond)
+        if conn.bytesAvailable() > 0:
+            respond()
+
+    server.newConnection.connect(accept)
+    return server
+
+
+def test_in_app_download_verify_later_cancel_and_sha_mismatch(
+    app, tmp_path, monkeypatch
+):
+    import hashlib
+    from tractedit_pkg.updater.models import InstallContext, InstallKind, UpdateState
+
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    state_dir = tmp_path / "updater_state"
+    monkeypatch.setenv("TRACTEDIT_UPDATER_STATE_DIR", str(state_dir))
+    monkeypatch.setattr(updates.sys, "platform", "win32")
+    monkeypatch.setattr(updates, "__version__", "3.9.0")
+    monkeypatch.setattr(updates, "ALLOWED_DOWNLOAD_HOSTS", frozenset({"127.0.0.1"}))
+    monkeypatch.setattr(updates, "ALLOW_HTTP_HOSTS", frozenset({"127.0.0.1"}))
+
+    asset_name = "TractEdit-3.10.0-windows-x64-setup.exe"
+    checksums_name = "TractEdit-3.10.0-checksums.sha256"
+    good_payload = b"MZ" + b"payload-data" * 1024
+    good_sha = hashlib.sha256(good_payload).hexdigest()
+
+    routes = {}
+    window = QMainWindow()
+    window.settings = QSettings(
+        str(tmp_path / "inapp.ini"), QSettings.Format.IniFormat
+    )
+    server = _start_local_update_server(window, routes)
+    base = f"http://127.0.0.1:{server.serverPort()}"
+    monkeypatch.setattr(updates, "API_URL", f"{base}/latest")
+
+    release_json = json.dumps(
+        {
+            "tag_name": "v3.10.0",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": asset_name,
+                    "state": "uploaded",
+                    "size": len(good_payload),
+                    "browser_download_url": f"{base}/asset",
+                },
+                {
+                    "name": checksums_name,
+                    "state": "uploaded",
+                    "size": 128,
+                    "browser_download_url": f"{base}/checksums",
+                },
+            ],
+        }
+    ).encode("utf-8")
+
+    routes["/latest"] = (200, {"Content-Type": "application/json"}, release_json)
+    routes["/checksums"] = (
+        200,
+        {"Content-Type": "text/plain"},
+        f"{good_sha}  {asset_name}\n".encode("utf-8"),
+    )
+    routes["/asset"] = (200, {"Content-Type": "application/octet-stream"}, good_payload)
+
+    ctx = InstallContext(
+        kind=InstallKind.WINDOWS_INNO,
+        platform="win32",
+        arch="x86_64",
+        executable=install_dir / "TractEdit.exe",
+        install_root=install_dir,
+        can_in_app_update=True,
+        target_path=install_dir,
+    )
+    controller = updates.UpdateNotifier(window, install_context=ctx)
+    try:
+        # 1. Valid download -> SHA-256 verification -> READY_TO_RESTART -> Later
+        controller.check(manual=True)
+        _wait_for(app, lambda: controller.state == UpdateState.AVAILABLE)
+        controller.start_download()
+        _wait_for(app, lambda: controller.state == UpdateState.READY_TO_RESTART)
+        assert controller._staged_path is not None and controller._staged_path.is_file()
+        assert controller._part_path is None
+        controller.defer_restart()
+        assert "Restart to Update to v3.10.0" in controller.release_action.text()
+        assert not controller._dialog.isVisible()
+
+        staged = controller._staged_path
+        staged.write_bytes(b"MZ" + b"x" * (len(good_payload) - 2))
+        assert controller.restart_and_update()
+        _wait_for(app, lambda: controller.state == UpdateState.FAILED)
+        assert not (state_dir / "update-status.json").exists()
+        assert controller._staged_path is None
+        assert controller._staged_sha256 == ""
+
+        # 2. SHA-256 mismatch rejects payload and deletes temporary file
+        staged.unlink()
+        controller._staged_path = None
+        controller._staged_tag = ""
+        controller.state = UpdateState.AVAILABLE
+        routes["/asset"] = (
+            200,
+            {"Content-Type": "application/octet-stream"},
+            b"MZ" + b"tampered-bytes",
+        )
+        controller.start_download()
+        _wait_for(app, lambda: controller.state == UpdateState.FAILED)
+        assert controller._staged_path is None
+        assert not list(state_dir.glob("*.part"))
+
+        # 3. Disallowed redirect host is rejected and does not stage file
+        routes["/asset"] = (
+            302,
+            {"Location": "https://evil.example.com/payload.exe"},
+            b"",
+        )
+        controller.state = UpdateState.AVAILABLE
+        controller.start_download()
+        _wait_for(app, lambda: controller.state == UpdateState.FAILED)
+        assert controller._staged_path is None
+        assert not list(state_dir.glob("*.part"))
+
+        # 4. Cancellation mid-download aborts cleanly and removes .part
+        stalled = []
+
+        def stall_asset(conn):
+            conn.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n"
+                b"Connection: close\r\n\r\nMZpartial"
+            )
+            conn.flush()
+            stalled.append(conn)
+
+        routes["/asset"] = stall_asset
+        controller.state = UpdateState.AVAILABLE
+        controller.start_download()
+        _wait_for(
+            app,
+            lambda: controller.state == UpdateState.DOWNLOADING_ASSET
+            and controller._downloaded_bytes > 0,
+        )
+        controller.cancel_download()
+        _wait_for(
+            app,
+            lambda: controller.state == UpdateState.CANCELLED
+            and controller._download_reply is None,
+        )
+        assert not list(state_dir.glob("*.part"))
+        for conn in stalled:
+            conn.abort()
+
+        # 5. Missing checksums falls back cleanly to browser release page
+        routes["/latest"] = (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "tag_name": "v3.10.1",
+                    "draft": False,
+                    "prerelease": False,
+                    "assets": [
+                        {
+                            "name": "TractEdit-3.10.1-windows-x64-setup.exe",
+                            "state": "uploaded",
+                            "size": 100,
+                            "browser_download_url": f"{base}/asset",
+                        }
+                    ],
+                }
+            ).encode("utf-8"),
+        )
+        opened = []
+        monkeypatch.setattr(
+            updates.QDesktopServices,
+            "openUrl",
+            lambda url: opened.append(url.toString()) or True,
+        )
+        controller.check(manual=True)
+        _wait_for(app, lambda: controller.state == UpdateState.FALLBACK_BROWSER)
+        controller.release_action.trigger()
+        assert opened == [f"{updates.RELEASES_URL}/tag/v3.10.1"]
+
+        # 6. Native GitHub asset.digest verifies directly without checksums.sha256
+        routes.pop("/checksums", None)
+        routes["/asset"] = (
+            200,
+            {"Content-Type": "application/octet-stream"},
+            good_payload,
+        )
+        routes["/latest"] = (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "tag_name": "v3.10.2",
+                    "draft": False,
+                    "prerelease": False,
+                    "assets": [
+                        {
+                            "name": "TractEdit-3.10.2-windows-x64-setup.exe",
+                            "state": "uploaded",
+                            "size": len(good_payload),
+                            "browser_download_url": f"{base}/asset",
+                            "digest": f"sha256:{good_sha}",
+                        }
+                    ],
+                }
+            ).encode("utf-8"),
+        )
+        controller.check(manual=True)
+        _wait_for(app, lambda: controller.state == UpdateState.AVAILABLE)
+        assert controller._plan is not None
+        assert controller._plan.checksums_asset is None
+        assert controller._plan.asset.sha256 == good_sha
+        controller.start_download()
+        _wait_for(app, lambda: controller.state == UpdateState.READY_TO_RESTART)
+        assert controller._staged_path is not None and controller._staged_path.is_file()
+        controller._staged_path.unlink()
+        controller._staged_path = None
+        controller._staged_tag = ""
+
+        # 7. Conflict between checksums.sha256 and native digest fails before download
+        asset_v3 = "TractEdit-3.10.3-windows-x64-setup.exe"
+        routes["/checksums"] = (
+            200,
+            {"Content-Type": "text/plain"},
+            f"{'b' * 64}  {asset_v3}\n".encode("utf-8"),
+        )
+        routes["/latest"] = (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "tag_name": "v3.10.3",
+                    "draft": False,
+                    "prerelease": False,
+                    "assets": [
+                        {
+                            "name": asset_v3,
+                            "state": "uploaded",
+                            "size": len(good_payload),
+                            "browser_download_url": f"{base}/asset",
+                            "digest": f"sha256:{good_sha}",
+                        },
+                        {
+                            "name": "TractEdit-3.10.3-checksums.sha256",
+                            "state": "uploaded",
+                            "size": 128,
+                            "browser_download_url": f"{base}/checksums",
+                        },
+                    ],
+                }
+            ).encode("utf-8"),
+        )
+        controller.check(manual=True)
+        _wait_for(app, lambda: controller.state == UpdateState.AVAILABLE)
+        controller.start_download()
+        _wait_for(app, lambda: controller.state == UpdateState.FAILED)
+        assert controller._staged_path is None
+    finally:
+        controller.close()
+        server.close()
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+        assert not controller._schedule.isActive()
+        assert not controller._timeout.isActive()
+        assert not controller._download_timeout.isActive()
+        assert controller._download_reply is None
+        assert controller._dialog is None or not controller._dialog.isVisible()
+
+
+def test_cancel_during_restart_recheck_restores_ready_state(app, tmp_path):
+    from types import SimpleNamespace
+    from tractedit_pkg.updater.models import UpdateState
+
+    window = QMainWindow()
+    window.settings = QSettings(
+        str(tmp_path / "cancel_recheck.ini"), QSettings.Format.IniFormat
+    )
+    controller = updates.UpdateNotifier(window)
+    cancelled = []
+    try:
+        staged = tmp_path / "setup.exe"
+        staged.write_bytes(b"MZ")
+        controller._staged_path = staged
+        controller.state = UpdateState.VERIFYING
+        controller._verify_worker = SimpleNamespace(
+            _recheck=True,
+            cancel=lambda: cancelled.append(True),
+        )
+        controller.cancel_download()
+        assert cancelled == [True]
+        assert controller.state == UpdateState.READY_TO_RESTART
+        assert controller._staged_path == staged
+    finally:
+        controller._verify_worker = None
+        controller.close()
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
+def test_update_tip_buttons_are_keyboard_focusable_without_stealing_focus(
+    app, tmp_path
+):
+    from PyQt6.QtCore import Qt
+
+    window = QMainWindow()
+    window.settings = QSettings(
+        str(tmp_path / "tip_focus.ini"), QSettings.Format.IniFormat
+    )
+    controller = updates.UpdateNotifier(window)
+    try:
+        window.show()
+        app.setActiveWindow(window)
+        app.processEvents()
+        controller._tag = "v3.10.0"
+        controller._tip_pending = True
+        controller._show_update_tip()
+        assert controller._tip is not None
+        assert controller._tip.focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert controller._tip_update.focusPolicy() == Qt.FocusPolicy.StrongFocus
+        assert controller._tip_close.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    finally:
+        controller.close()
+        window.close()
+        window.deleteLater()
+        app.processEvents()

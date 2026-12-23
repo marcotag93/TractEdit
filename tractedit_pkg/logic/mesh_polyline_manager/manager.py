@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ...render_batch import request_render
+from ...mesh.overlays import mesh_geometry_key
 from ...mesh.polylines import (
     DEFAULT_POLYLINE_COLOR,
     validated_color,
@@ -28,6 +29,7 @@ from ...mesh.polylines import (
     validate_polylines,
 )
 from ...utils import MAX_STACK_LEVELS, ROI_COLORS
+from ...workers import is_qt_deleted
 from .. import mesh_polyline_manager
 from ..state_manager import ActionType
 from .io_worker import PolylineIOMixin
@@ -45,6 +47,7 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
         super().__init__(main_window)
         self.mw = main_window
         self._polygon = None
+        self._locators = {}
         self.actors: dict[str, vtk.vtkActor] = {}
         self._picker = None
         self._pick_actor = None
@@ -88,6 +91,9 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
         })
         del stack[:-MAX_STACK_LEVELS]
         self.mw.unified_redo_stack.clear()
+        record_edit = getattr(self.mw, "_record_undoable_edit", None)
+        if callable(record_edit):
+            record_edit()
         self.mw._update_action_states()
 
     def can_replay_history(self) -> bool:
@@ -124,11 +130,17 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
         else:
             ids = {record["id"] for record in batch}
             records[:] = [record for record in records if record["id"] not in ids]
+            hover = getattr(mw, "scene_hover_controller", None)
             for identity in ids:
                 self._release_actor(self.actors.pop(identity))
+                if hover is not None:
+                    hover.on_annotation_removed(identity)
             if mesh_id is not None and not records:
                 mw.mesh_layers[mesh_id].pop("polylines", None)
         destination.append(source.pop())
+        record_step = getattr(mw, "_record_history_step", None)
+        if callable(record_step):
+            record_step(undo=undo)
         mw.mesh_manager._refresh_tree()
         mw.vtk_panel.render_window.Render()
 
@@ -146,15 +158,20 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
         self.mw.vtk_panel.scene.ResetCamera(bounds.ravel())
         self.mw.vtk_panel.scene.ResetCameraClippingRange()
 
-    def fit(self, mesh_id: str | None, identity: str) -> None:
+    def annotation_bounds(self, mesh_id: str | None, identity: str):
         record = self._record(mesh_id, identity)
-        if record is not None and self.mw.mesh_manager._can_mutate():
+        if record is not None:
             actor = self.actors.get(identity)
             if actor is not None and hasattr(actor, "patch"):
-                bounds = np.asarray(actor.patch.GetBounds(), dtype=np.float64).reshape(3, 2)
-            else:
-                points = record["points"]
-                bounds = np.column_stack((points.min(axis=0), points.max(axis=0)))
+                return np.asarray(actor.patch.GetBounds(), dtype=np.float64).reshape(3, 2)
+            points = record["points"]
+            return np.column_stack((points.min(axis=0), points.max(axis=0)))
+
+    def fit(self, mesh_id: str | None, identity: str) -> None:
+        if not self.mw.mesh_manager._can_mutate():
+            return
+        bounds = self.annotation_bounds(mesh_id, identity)
+        if bounds is not None:
             self._fit_bounds(bounds)
             self.mw.vtk_panel.render_window.Render()
 
@@ -218,14 +235,23 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
     def start(self, mesh_id: str) -> bool:
         if not self.available(mesh_id) or self.io_busy:
             return False
+        hover = getattr(self.mw, "scene_hover_controller", None)
+        if hover is not None:
+            hover.clear_hover(render=False)
         self.cancel(render=False)
         self._draft_style = validated_style()
         mw, panel = self.mw, self.mw.vtk_panel
         layer = mw.mesh_layers[mesh_id]
         try:
-            locator = vtk.vtkStaticCellLocator()
-            locator.SetDataSet(layer["polydata"])
-            locator.BuildLocator()
+            key = mesh_geometry_key(layer) + (layer["polydata"].GetMTime(),)
+            cached = self._locators.get(mesh_id)
+            if cached is None or cached[0] != key:
+                locator = vtk.vtkStaticCellLocator()
+                locator.SetDataSet(layer["polydata"])
+                locator.BuildLocator()
+                self._locators[mesh_id] = key, locator
+            else:
+                locator = cached[1]
             mapper = vtk.vtkPolyDataMapper()
             mapper.SetInputData(layer["polydata"])
             self._pick_actor = vtk.vtkActor()
@@ -314,6 +340,13 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
         if self.active or self.io_busy or not self.mw.mesh_manager._can_mutate():
             return
         panel = self.mw.vtk_panel
+        hover = getattr(self.mw, "scene_hover_controller", None)
+        if hover is not None:
+            hover.clear_hover(render=False)
+            target = hover.pick_at(position, for_click=True)
+            if target is not None:
+                self._exec_target_context_menu(position, target, hover)
+            return
         picker = vtk.vtkCellPicker()
         picker.PickFromListOn()
         targets = {}
@@ -343,6 +376,96 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
             finally:
                 menu.deleteLater()
 
+    def _exec_target_context_menu(self, position: QPoint, target, hover) -> None:
+        from ...mesh.covert_info import format_target_plain
+
+        panel = self.mw.vtk_panel
+        menu = QMenu(self.mw)
+        try:
+            header_text = format_target_plain(target)
+            if len(header_text) > 56:
+                header_text = header_text[:53] + "..."
+
+            if target.kind == "mesh":
+                mesh_id = target.mesh_id
+                can_draw = self.available(mesh_id)
+                draw_action = menu.addAction("Draw Polyline...")
+                draw_action.setEnabled(can_draw)
+                polygon_action = menu.addAction("Draw Surface Polygon...")
+                polygon_action.setEnabled(can_draw)
+                menu.addSeparator()
+                header = menu.addAction(header_text)
+                header.setEnabled(False)
+                locate_action = menu.addAction("Locate in Data Panel")
+                hide_action = menu.addAction("Hide Mesh")
+                fit_action = menu.addAction("Fit mesh in view")
+
+                selected = menu.exec(panel.vtk_widget.mapToGlobal(position))
+                if selected is None or mesh_id not in self.mw.mesh_layers:
+                    return
+                if selected is locate_action:
+                    hover.locate_in_data_panel(target)
+                elif selected is draw_action:
+                    self.start(mesh_id)
+                elif selected is polygon_action:
+                    self.polygon_editor().start(mesh_id)
+                elif selected is hide_action:
+                    self.mw.mesh_manager.set_visible(mesh_id, False)
+                elif selected is fit_action:
+                    self.mw.mesh_manager.fit(mesh_id)
+                return
+
+            header = menu.addAction(header_text)
+            header.setEnabled(False)
+            menu.addSeparator()
+            locate_action = menu.addAction("Locate in Data Panel")
+
+            mesh_id = target.mesh_id
+            identity = target.item_id
+            is_polygon = target.kind == "mesh_polygon"
+            noun = "Surface Polygon" if is_polygon else "Polyline"
+
+            hide_action = menu.addAction(f"Hide {noun}")
+            rename_action = menu.addAction(f"Rename {noun}...")
+            color_action = menu.addAction("Change Color...")
+            fit_action = menu.addAction(f"Fit {noun.lower()} in view")
+
+            draw_action = polygon_action = None
+            if mesh_id is not None and self.available(mesh_id):
+                mesh_name = self.mw.mesh_layers[mesh_id]["display_name"]
+                if len(mesh_name) > 28:
+                    mesh_name = mesh_name[:25] + "..."
+                menu.addSeparator()
+                draw_action = menu.addAction(f"Draw Polyline on {mesh_name}...")
+                polygon_action = menu.addAction(
+                    f"Draw Surface Polygon on {mesh_name}..."
+                )
+
+            selected = menu.exec(panel.vtk_widget.mapToGlobal(position))
+            if selected is None:
+                return
+            if selected is draw_action and mesh_id is not None:
+                self.start(mesh_id)
+                return
+            if selected is polygon_action and mesh_id is not None:
+                self.polygon_editor().start(mesh_id)
+                return
+            if self._record(mesh_id, identity) is None:
+                return
+            if selected is locate_action:
+                hover.locate_in_data_panel(target)
+            elif selected is hide_action:
+                self.set_visible(mesh_id, identity, False)
+                self.mw.mesh_manager._refresh_tree()
+            elif selected is rename_action:
+                self.rename(mesh_id, identity)
+            elif selected is color_action:
+                self.change_color(mesh_id, identity)
+            elif selected is fit_action:
+                self.fit(mesh_id, identity)
+        finally:
+            menu.deleteLater()
+
     def pick(self, position: QPoint) -> np.ndarray | None:
         if not self.active or not self.available(self.mw.mesh_polyline_mesh_id):
             return None
@@ -368,8 +491,17 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
                 self._right_press = None
             elif kind == QEvent.Type.MouseButtonRelease:
                 self._right_press = None
-                if event.button() == Qt.MouseButton.RightButton and self.mw.mesh_layers:
-                    QTimer.singleShot(0, lambda: self._surface_menu(position))
+                if event.button() == Qt.MouseButton.RightButton and (
+                    self.mw.mesh_layers or self.mw.standalone_polylines
+                ):
+                    QTimer.singleShot(
+                        0,
+                        lambda pos=position: (
+                            None
+                            if is_qt_deleted(self) or is_qt_deleted(self.mw)
+                            else self._surface_menu(pos)
+                        ),
+                    )
 
     def eventFilter(self, watched, event) -> bool:
         if self._polygon and self._polygon.busy:
@@ -461,8 +593,6 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
                 return True
             if event_type == QEvent.Type.MouseMove and not event.buttons():
                 self._position = event.position().toPoint()
-                if self._polygon and self._polygon.layer is not None:
-                    return True
                 if self.mw.mesh_polyline_points and not self._timer.isActive():
                     self._timer.start()
                 return True
@@ -538,10 +668,18 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
         if self._floating is None:
             return
         points = self.mw.mesh_polyline_points
-        visible = point is not None and bool(points)
+        polygon = self._polygon and self._polygon.layer is not None
+        if polygon:
+            path = self._polygon.hover(point, self._picker.GetCellId())
+            visible = path is not None
+            if visible:
+                line, _ = mesh_polyline_manager.polyline_display_data(path)
+                self._floating.GetMapper().SetInputData(line)
+        else:
+            visible = point is not None and bool(points)
         if not visible and not self._floating.GetVisibility():
             return
-        if visible:
+        if visible and not polygon:
             self._floating_source.SetPoint1(*points[-1])
             self._floating_source.SetPoint2(*point)
         self._floating.SetVisibility(visible)
@@ -688,6 +826,9 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
             if hasattr(actor, "patch"):
                 actor.patch.SetVisibility(visible)
             actor.polyline_markers.SetVisibility(visible and record["show_points"])
+        hover = getattr(self.mw, "scene_hover_controller", None)
+        if hover is not None:
+            hover.refresh_highlights(render=False)
         if cancelled or (render and records):
             request_render(self.mw.vtk_panel, self.mw.vtk_panel.render_window)
 
@@ -701,7 +842,9 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
 
     def remove_mesh(self, mesh_id: str, *, update_actions: bool = True) -> None:
         self._forget_history(mesh_id)
+        self._locators.pop(mesh_id, None)
         if self._polygon:
+            self._polygon.stop_job(mesh_id)
             self._polygon.cache.pop(mesh_id, None)
         self.cancel_io(mesh_id)
         if self.mw.mesh_polyline_mesh_id == mesh_id:
@@ -710,6 +853,9 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
             actor = self.actors.pop(record["id"], None)
             if actor is not None:
                 self._release_actor(actor)
+        hover = getattr(self.mw, "scene_hover_controller", None)
+        if hover is not None:
+            hover.on_mesh_removed(mesh_id)
         if not self.actors and not self.active:
             self._style_timer.stop()
             self._style_dirty = False
@@ -722,12 +868,18 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
             if actor is not None:
                 self._release_actor(actor)
         self.mw.standalone_polylines.clear()
+        hover = getattr(self.mw, "scene_hover_controller", None)
+        if hover is not None:
+            hover.refresh_highlights(render=False)
         if not self.actors:
             self._style_timer.stop()
             self._style_dirty = False
         request_render(self.mw.vtk_panel, self.mw.vtk_panel.render_window)
 
     def close(self) -> None:
+        self._locators.clear()
+        if self._polygon is not None:
+            self._polygon.stop_job()
         self.cancel_io(all_targets=True)
         self.cancel(render=False)
         self._style_timer.stop()
@@ -738,6 +890,9 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
         if self._polygon is not None:
             self._polygon.cache.clear()
         self.mw.standalone_polylines.clear()
+        hover = getattr(self.mw, "scene_hover_controller", None)
+        if hover is not None:
+            hover.clear_all(render=False)
 
     def _record(self, mesh_id: str | None, identity: str) -> MeshPolyline | None:
         if mesh_id is not None and mesh_id not in self.mw.mesh_layers:
@@ -751,7 +906,15 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
             None,
         )
 
-    def set_color(self, mesh_id: str | None, identity: str, color) -> None:
+    def set_color(
+        self,
+        mesh_id: str | None,
+        identity: str,
+        color,
+        *,
+        refresh_tree: bool = True,
+        refresh_highlights: bool = True,
+    ) -> None:
         record = self._record(mesh_id, identity)
         if record is not None and self.mw.mesh_manager._can_mutate():
             color = validated_color(color)
@@ -760,12 +923,18 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
             if hasattr(self.actors[identity], 'patch'):
                 self.actors[identity].patch.GetProperty().SetColor(*color)
             record["color"] = color
-            self.mw._update_data_panel_display()
-            self.mw.vtk_panel.render_window.Render()
+            if refresh_highlights:
+                hover = getattr(self.mw, "scene_hover_controller", None)
+                if hover is not None:
+                    hover.refresh_highlights(render=False)
+            if refresh_tree:
+                self.mw._update_data_panel_display()
+            request_render(self.mw.vtk_panel, self.mw.vtk_panel.render_window)
 
     def set_style(
         self, mesh_id: str | None, identity: str | None, *,
         line_width=None, point_size=None, show_points=None, final=False,
+        refresh_highlights: bool = True,
     ) -> None:
         draft = identity is None and self.active
         record = self._draft_style if draft else self._record(mesh_id, identity)
@@ -786,6 +955,10 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
             markers.SetVisibility(actor.GetVisibility() and style["show_points"])
             if draft:
                 self._floating.GetProperty().SetLineWidth(style["line_width"])
+            elif refresh_highlights:
+                hover = getattr(self.mw, "scene_hover_controller", None)
+                if hover is not None:
+                    hover.refresh_highlights(render=False)
             self._style_dirty = True
             if not self._style_timer.isActive():
                 self._style_timer.start()
@@ -819,7 +992,7 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
             record["visible"] = bool(visible)
             self.sync_visibility(mesh_id)
 
-    def remove(self, mesh_id: str | None, identity: str) -> None:
+    def remove(self, mesh_id: str | None, identity: str, *, refresh=True) -> None:
         record = self._record(mesh_id, identity)
         if record is not None and self.mw.mesh_manager._can_mutate():
             worker = self.mw._polyline_io_thread
@@ -832,11 +1005,15 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
                 del self.mw.mesh_layers[mesh_id]["polylines"]
             actor = self.actors.pop(identity)
             self._release_actor(actor)
+            hover = getattr(self.mw, "scene_hover_controller", None)
+            if hover is not None:
+                hover.on_annotation_removed(identity)
             if not self.actors and not self.active:
                 self._style_timer.stop()
                 self._style_dirty = False
-            self.mw.mesh_manager._refresh_tree()
-            self.mw.vtk_panel.render_window.Render()
+            if refresh:
+                self.mw.mesh_manager._refresh_tree()
+                self.mw.vtk_panel.render_window.Render()
 
             self._remember(mesh_id, "remove", [record], index)
 
@@ -876,7 +1053,7 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
         if mesh_id is None:
             _build_annotation_group(
                 parent, None, records,
-                label="Standalone polylines",
+                label="Polylines",
                 group_type="standalone_polylines",
                 item_type="standalone_polyline",
                 component="polylines",
@@ -910,6 +1087,23 @@ class MeshPolylineManager(QObject, PolylineIOMixin):
             identity = data["component"]
             record = self._record(mesh_id, identity)
             noun = "Surface Polygon" if record and "region" in record else "Polyline"
+            if record and "region" in record:
+                mapping = self.mw.surface_mapping_manager.for_mesh(mesh_id)
+                action = menu.addAction("Select streamlines mapped to territory")
+                action.setEnabled(mapping is not None and mapping.result_actions_enabled)
+                if mapping is not None:
+                    result = mapping.bundle
+
+                    def apply_mapping(keep_only):
+                        current = self.mw.surface_mapping_manager.for_mesh(mesh_id)
+                        if (current is not None and current.bundle is result
+                                and self._record(mesh_id, identity) is record):
+                            current.select_associated(record["region"]["faces"], keep_only=keep_only)
+
+                    action.triggered.connect(lambda: apply_mapping(False))
+                    keep = menu.addAction("Keep only streamlines mapped to territory")
+                    keep.setEnabled(mapping.result_actions_enabled)
+                    keep.triggered.connect(lambda: apply_mapping(True))
             for label, callback in (
                 (f"Rename {noun}...", self.rename),
                 ("Change Color...", self.change_color),

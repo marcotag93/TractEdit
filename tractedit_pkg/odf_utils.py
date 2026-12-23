@@ -19,7 +19,48 @@ from scipy.special import sph_harm_y
 from vtk.util import numpy_support
 
 
-SUPPORTED_SH_BASES = frozenset({"mrtrix3", "tournier07"})
+SUPPORTED_SH_BASES = frozenset({"mrtrix3", "tournier07", "descoteaux07"})
+
+
+def load_odf_coefficients(path, cancelled):
+    """Read scaled SH coefficients one volume at a time in NIfTI file order."""
+    import nibabel as nib
+    from nibabel.openers import ImageOpener
+    from .reference_grid import validate_affine
+    from .session.io import checkpoint
+
+    checkpoint(cancelled)
+    image = nib.load(path, mmap=False)
+    affine = validate_affine(image.affine, "ODF")
+    if len(image.shape) != 4:
+        raise ValueError("File must be a 4D volume (SH coefficients).")
+    if any(dim <= 0 for dim in image.shape[:3]):
+        raise ValueError("ODF volume must have non-empty spatial dimensions.")
+    order = calculate_sh_order(image.shape[-1])
+    data = np.empty(image.shape, dtype=np.float32, order="F")
+    dataobj = image.dataobj
+    if isinstance(dataobj, nib.arrayproxy.ArrayProxy):
+        spec = (
+            dataobj.shape,
+            dataobj.dtype,
+            dataobj.offset,
+            dataobj.slope,
+            dataobj.inter,
+        )
+        # Keep one scoped stream open for sequential reads and deterministic close.
+        with ImageOpener(dataobj.file_like) as stream:
+            proxy = nib.arrayproxy.ArrayProxy(
+                stream, spec, mmap=False, order=dataobj.order
+            )
+            for index in range(image.shape[-1]):
+                checkpoint(cancelled)
+                data[..., index] = proxy[..., index]
+    else:
+        for index in range(image.shape[-1]):
+            checkpoint(cancelled)
+            data[..., index] = dataobj[..., index]
+    checkpoint(cancelled)
+    return data, affine, order
 
 
 # ============================================================================
@@ -76,7 +117,7 @@ def compute_sh_basis(
     sh_order: int,
     basis_type: str = "tournier07",
 ) -> np.ndarray:
-    """Compute the symmetric real MRtrix3 spherical harmonic basis."""
+    """Compute the selected symmetric real spherical harmonic basis."""
     if not isinstance(sh_order, Integral) or isinstance(sh_order, bool):
         raise ValueError("SH order must be a non-negative even integer.")
     sh_order = int(sh_order)
@@ -100,10 +141,14 @@ def compute_sh_basis(
     n_coeffs = (sh_order + 1) * (sh_order + 2) // 2
     B = np.zeros((len(vertices), n_coeffs))
 
+    descoteaux = basis_type.casefold() == "descoteaux07"
     idx = 0
     for degree in range(0, sh_order + 1, 2):
         for m in range(-degree, degree + 1):
-            if m < 0:
+            if descoteaux and m:
+                harmonic = sph_harm_y(degree, m, polar, azimuth)
+                basis_val = np.sqrt(2) * (harmonic.imag if m > 0 else harmonic.real)
+            elif m < 0:
                 basis_val = np.sqrt(2) * sph_harm_y(degree, abs(m), polar, azimuth).imag
             elif m == 0:
                 basis_val = sph_harm_y(degree, 0, polar, azimuth).real

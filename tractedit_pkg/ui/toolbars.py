@@ -16,6 +16,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from PyQt6.QtWidgets import (
+    QFrame,
     QToolBar,
     QWidget,
     QHBoxLayout,
@@ -29,9 +30,10 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QLineEdit,
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QEvent, Qt
 from PyQt6.QtGui import QAction, QIcon, QPixmap, QImage
 
+from .elided_label import ElidedLabel
 from .theme_manager import ThemeManager
 from ..utils import get_asset_path
 
@@ -52,6 +54,49 @@ SLIDER_PRECISION = 1000
 # ============================================================================
 # Toolbars Manager Class
 # ============================================================================
+
+
+def _separator() -> QFrame:
+    frame = QFrame()
+    frame.setFrameShape(QFrame.Shape.VLine)
+    frame.setFrameShadow(QFrame.Shadow.Sunken)
+    return frame
+
+
+class _OpacitySlider(QSlider):
+    def __init__(self, label: QLabel):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.label = label
+
+    def _update_label(self):
+        target = self.property("opacityTarget")
+        if target and self.isEnabled():
+            text = f"{target} opacity {self.value()}%"
+            min_width = self.label.fontMetrics().horizontalAdvance(
+                f"{target} opacity 100%"
+            )
+            self.label.setMinimumWidth(min_width)
+        else:
+            text = "Opacity"
+            self.label.setMinimumWidth(0)
+            if not self.isEnabled():
+                self.setToolTip("")
+        self.label.setText(text)
+        self.setAccessibleName(text)
+
+    def sliderChange(self, change):
+        super().sliderChange(change)
+        if change == self.SliderChange.SliderValueChange:
+            self._update_label()
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.EnabledChange or (
+            event.type() == QEvent.Type.DynamicPropertyChange
+            and event.propertyName() == b"opacityTarget"
+        ):
+            self._update_label()
+        return handled
 
 
 class ToolbarsManager:
@@ -78,12 +123,6 @@ class ToolbarsManager:
         """Returns the default button style from theme manager."""
         manager = getattr(self.mw, "theme_manager", None)
         return manager.get_button_style_default() if manager else ThemeManager.button_style(False)
-
-    def _get_label_color(self) -> str:
-        """Returns the label color based on current theme."""
-        if getattr(self.mw, "theme_manager", None) is not None and self.mw.theme_manager.is_dark_theme():
-            return "#dddddd"
-        return "#333333"
 
     def create_main_toolbar(self) -> None:
         """Creates the main toolbar with skip, opacity, and drawing controls."""
@@ -122,15 +161,16 @@ class ToolbarsManager:
         layout.addWidget(mw.skip_spinbox)
 
         # Spacer
-        layout.addSpacing(20)
-        layout.addWidget(QLabel("|"))
-        layout.addSpacing(20)
+        layout.addSpacing(5)
+        layout.addWidget(_separator())
+        layout.addSpacing(5)
 
         # Opacity Control
-        mw.opacity_label = QLabel("Opacity: ")
+        mw.opacity_label = QLabel("Opacity")
         layout.addWidget(mw.opacity_label)
 
-        mw.opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        mw.opacity_slider = _OpacitySlider(mw.opacity_label)
+        mw.opacity_label.setBuddy(mw.opacity_slider)
         mw.opacity_slider.setRange(0, 100)
         mw.opacity_slider.setValue(100)
         mw.opacity_slider.setFixedWidth(120)
@@ -146,18 +186,17 @@ class ToolbarsManager:
         self._add_sphere_radius_control(layout)
 
         # Brush Size Control
-        layout.addSpacing(15)
-        layout.addWidget(QLabel("|"))
-        layout.addSpacing(15)
+        layout.addSpacing(5)
+        layout.addWidget(_separator())
+        layout.addSpacing(5)
 
         mw.brush_label = QLabel("Brush:")
-        label_color = self._get_label_color()
-        mw.brush_label.setStyleSheet(f"font-weight: bold; color: {label_color};")
+        mw.brush_label.setStyleSheet("font-weight: bold;")
         layout.addWidget(mw.brush_label)
 
         # Brush size value label
         mw.brush_size_label = QLabel(f"{mw.draw_brush_size}")
-        mw.brush_size_label.setStyleSheet(ThemeManager.brush_value_style())
+        mw.brush_size_label.setStyleSheet(mw.theme_manager.brush_value_style())
         layout.addWidget(mw.brush_size_label)
 
         # Brush size slider
@@ -167,8 +206,12 @@ class ToolbarsManager:
         mw.brush_size_slider.setToolTip("Brush size: 1-10 voxels")
         mw.brush_size_slider.setFixedWidth(100)
         mw.brush_size_slider.valueChanged.connect(mw._on_brush_size_changed)
-        mw.brush_size_slider.setStyleSheet(ThemeManager.initial_slider_style())
+        mw.brush_size_slider.setStyleSheet(mw.theme_manager.get_slider_style())
         layout.addWidget(mw.brush_size_slider)
+
+        for control in (mw.brush_label, mw.brush_size_label, mw.brush_size_slider):
+            control.setEnabled(mw.draw_mode_action.isEnabled())
+            mw.draw_mode_action.enabledChanged.connect(control.setEnabled)
 
         # Add stretch to push items to the left
         layout.addStretch()
@@ -195,6 +238,7 @@ class ToolbarsManager:
             action = getattr(mw, f"{mode}_mode_action")
             action.setIcon(create_icon())
             button.setDefaultAction(action)
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
             button.setStyleSheet(button_style)
             layout.addWidget(button)
@@ -215,14 +259,13 @@ class ToolbarsManager:
         radius_layout.setSpacing(5)
 
         # Separator
-        separator = QLabel("|")
-        separator.setStyleSheet("color: #888;")
+        separator = _separator()
         radius_layout.addWidget(separator)
         radius_layout.addSpacing(10)
 
         # Label
         radius_label = QLabel("Radius:")
-        radius_label.setStyleSheet(f"font-weight: bold; color: {self._get_label_color()};")
+        radius_label.setStyleSheet("font-weight: bold;")
         radius_layout.addWidget(radius_label)
 
         # Spinbox for radius value
@@ -237,7 +280,7 @@ class ToolbarsManager:
             "Ctrl+Scroll over 2D views also adjusts radius."
         )
         mw.sphere_radius_spinbox.setFixedWidth(90)
-        mw.sphere_radius_spinbox.setStyleSheet(ThemeManager.initial_spinbox_style())
+        mw.sphere_radius_spinbox.setStyleSheet(mw.theme_manager.get_spinbox_style())
         # Preview on value change, apply on editing finished
         mw.sphere_radius_spinbox.valueChanged.connect(mw._on_sphere_radius_preview)
         mw.sphere_radius_spinbox.editingFinished.connect(mw._on_sphere_radius_changed)
@@ -387,8 +430,10 @@ class ToolbarsManager:
         layout.setSpacing(10)
 
         # Data Info Label
-        mw.data_info_label = QLabel(" No data loaded ")
-        mw.data_info_label.setStyleSheet("border: 1px solid grey; padding: 2px;")
+        mw.data_info_label = ElidedLabel()
+        mw.data_info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        mw.data_info_label.setText(" No data loaded ")
+        mw.data_info_label.setObjectName("dataInfo")
         layout.addWidget(mw.data_info_label, 1)
 
         # RAS Coordinate Display
@@ -404,12 +449,12 @@ class ToolbarsManager:
         )
         mw.ras_coordinate_input.setMinimumWidth(150)
         mw.ras_coordinate_input.setMaximumWidth(180)
-        mw.ras_coordinate_input.setStyleSheet("border: 1px solid grey; padding: 2px;")
+        mw.ras_coordinate_input.setObjectName("rasCoordinates")
         layout.addWidget(mw.ras_coordinate_input, 0)
 
         # Add Container to Status Bar
         mw.status_bar = mw.statusBar()
-        mw.status_bar.addPermanentWidget(mw.permanent_status_widget)
+        mw.status_bar.addPermanentWidget(mw.permanent_status_widget, 1)
 
         # Connect Signal for Manual Entry
         mw.ras_coordinate_input.returnPressed.connect(mw._on_ras_coordinate_entered)

@@ -27,9 +27,9 @@ from .models import (
     SurfaceMappingResult,
     _check_cancel,
 )
+from .bvh import SegmentCandidates
 from .queries import (
     _plane_weights,
-    candidate_blocks,
     closest_points,
     empty_records,
     flat_streamline_source,
@@ -162,6 +162,7 @@ class _Hit:
     end_weights: tuple[float, float, float] | np.ndarray
     overlap: bool = False
     interior_normal: list[float] | None = None
+    tolerance_touch: bool = False
 
 
 def _clip_coplanar(
@@ -217,9 +218,32 @@ def _degenerate_segment_hits(
     return hits
 
 
+def _straight_run(line, segment, direction, cancel_check):
+    """Find original endpoints across collinear subdivisions of a segment."""
+    first, last = segment, segment + 1
+    for step in (-1, 1):
+        index = first if step < 0 else last
+        while 0 <= index + step < len(line):
+            if index % 1024 == 0:
+                _check_cancel(cancel_check)
+            delta = np.asarray(line[index + step], dtype=np.float64) - line[index]
+            length = np.linalg.norm(delta)
+            if length and (
+                step * np.dot(delta, direction) <= 0
+                or np.linalg.norm(np.cross(delta, direction)) > _PARALLEL_TOL * length
+            ):
+                break
+            index += step
+        if step < 0:
+            first = index
+        else:
+            last = index
+    return first, last
+
+
 def _eval_segment_batch(
     geometry: SurfaceGeometry,
-    seg_targets: list[tuple[dict[int, list[_Hit]], int]],
+    seg_targets: list[tuple[dict[int, list[_Hit]], int, np.ndarray]],
     seg_p: list[Sequence[float]],
     seg_q: list[Sequence[float]],
     seg_len: list[float],
@@ -257,13 +281,26 @@ def _eval_segment_batch(
     nd = d_pair[:, 0] * nx + d_pair[:, 1] * ny + d_pair[:, 2] * nz
     epsilon = geometry.epsilon_mm
     parallel = np.abs(nd) <= _PARALLEL_TOL * len_pair
-    coplanar = parallel & (np.abs(d0) <= epsilon) & (np.abs(d1) <= epsilon)
+    same_side = ((d0 > 0) & (d1 > 0)) | ((d0 < 0) & (d1 < 0))
+    coplanar = (np.abs(d0) <= epsilon) & (np.abs(d1) <= epsilon)
     seg_of_pair = None
     if np.any(coplanar):
         seg_of_pair = np.repeat(np.arange(batch_size, dtype=np.int64), counts)
+        runs = {}
         for i in np.flatnonzero(coplanar):
             s = int(seg_of_pair[i])
             row = int(tri_rows[i])
+            seg_hits, seg_id, line = seg_targets[s]
+            if not parallel[i] and len(line) > 2:
+                run = runs.get(id(line))
+                if run is None or not run[0] <= seg_id < run[1]:
+                    run = _straight_run(
+                        line, seg_id, seg_d_arr[s] / seg_len_arr[s], cancel_check
+                    )
+                    runs[id(line)] = run
+                if any(abs((line[j] - v0[i]) @ nr[i]) > epsilon for j in run):
+                    coplanar[i] = False
+                    continue
             clipped = _clip_coplanar(
                 seg_p_arr[s],
                 seg_q_arr[s],
@@ -274,7 +311,6 @@ def _eval_segment_batch(
             if clipped is not None:
                 start, end, a, b = clipped
                 length_s = float(seg_len_arr[s])
-                seg_hits, seg_id = seg_targets[s]
                 seg_hits.setdefault(seg_id, []).append(
                     _Hit(row, start, end, a, b, (end - start) * length_s > epsilon)
                 )
@@ -286,6 +322,11 @@ def _eval_segment_batch(
     params = d0_e / (d0_e - d1[idx])
     tol_t = epsilon / len_pair[idx]
     keep = (params >= -tol_t) & (params <= 1.0 + tol_t)
+    near_endpoint = ~keep & same_side[idx] & (
+        np.minimum(np.abs(d0_e), np.abs(d1[idx])) <= epsilon
+    )
+    params[near_endpoint] = np.abs(d1[idx[near_endpoint]]) < np.abs(d0_e[near_endpoint])
+    keep |= near_endpoint
     if not np.any(keep):
         return
     idx = idx[keep]
@@ -314,7 +355,7 @@ def _eval_segment_batch(
         (u_h > tols_h[:, 0]) & (v_h > tols_h[:, 1]) & (w_h > tols_h[:, 2])
     ).tolist()
     norms_h = nr[hit_idx].tolist()
-    for s, row, t_val, wu, wv, ww, is_strict, norm in zip(
+    for s, row, t_val, wu, wv, ww, is_strict, norm, tolerance_touch in zip(
         seg_of_pair[hit_idx].tolist(),
         rows_k[hit_j].tolist(),
         params[hit_j].tolist(),
@@ -323,11 +364,13 @@ def _eval_segment_batch(
         w_h.tolist(),
         strict_h,
         norms_h,
+        near_endpoint[keep][hit_j].tolist(),
     ):
-        seg_hits, seg_id = seg_targets[s]
+        seg_hits, seg_id, _ = seg_targets[s]
         w_tup = (wu, wv, ww)
         hit = _Hit(
-            row, t_val, t_val, w_tup, w_tup, False, norm if is_strict else None
+            row, t_val, t_val, w_tup, w_tup, False, norm if is_strict else None,
+            tolerance_touch,
         )
         bucket = seg_hits.get(seg_id)
         if bucket is None:
@@ -793,6 +836,16 @@ def _apply_block_hits(
             dy_pq = q_vec[1] - p1
             dz_pq = q_vec[2] - p2
             for hit in hits:
+                if hit.tolerance_touch:
+                    vertex = segment + int(hit.start)
+                    other = vertex + (1 if hit.start else -1)
+                    if 0 <= other < len(line):
+                        normal = geometry.normals[hit.row]
+                        origin = geometry.points_ras[geometry.triangles[hit.row, 0]]
+                        distance = (line[vertex] - origin) @ normal
+                        adjacent = (line[other] - origin) @ normal
+                        if adjacent * np.sign(distance) <= abs(distance):
+                            continue
                 hit_frontier = arc + hit.start * length - epsilon
                 if active or (pending and pending[0].arc < hit_frontier):
                     pending, active, did_cross = _drain_state(
@@ -940,14 +993,14 @@ def _validate_long_line(
 
 def _enqueue_segments(
     geometry: SurfaceGeometry,
+    line: np.ndarray,
     block: np.ndarray,
     block_pts: list[list[float]],
     lengths: list[float],
     start_segment: int,
     seg_hits: dict[int, list[_Hit]],
-    locator,
-    vtk_ids,
-    b_targets: list[tuple[dict[int, list[_Hit]], int]],
+    candidates,
+    b_targets: list[tuple[dict[int, list[_Hit]], int, np.ndarray]],
     b_p: list[Sequence[float]],
     b_q: list[Sequence[float]],
     b_len: list[float],
@@ -958,34 +1011,13 @@ def _enqueue_segments(
     check_every_64: bool = False,
 ) -> int:
     epsilon = geometry.epsilon_mm
-    for offset in range(len(lengths)):
+    for offset, blocks in candidates.segments(block, cancel_check):
         if check_every_64 and (offset & 63) == 0:
             _check_cancel(cancel_check)
         length = lengths[offset]
         segment = start_segment + offset
         p_vec = block_pts[offset]
         q_vec = block_pts[offset + 1]
-        px, py, pz = p_vec
-        qx, qy, qz = q_vec
-        blocks = iter(
-            candidate_blocks(
-                geometry,
-                (
-                    (px if px < qx else qx) - epsilon,
-                    (py if py < qy else qy) - epsilon,
-                    (pz if pz < qz else qz) - epsilon,
-                ),
-                (
-                    (px if px > qx else qx) + epsilon,
-                    (py if py > qy else qy) + epsilon,
-                    (pz if pz > qz else qz) + epsilon,
-                ),
-                cancel_check,
-                locator=locator,
-                ids=vtk_ids,
-                check_initial_cancel=False,
-            )
-        )
         first_block = next(blocks, None)
         if first_block is None or not len(first_block):
             continue
@@ -1004,7 +1036,7 @@ def _enqueue_segments(
                 if len(blk):
                     _eval_segment_batch(
                         geometry,
-                        [(seg_hits, segment)],
+                        [(seg_hits, segment, line)],
                         [p_vec],
                         [q_vec],
                         [length],
@@ -1016,7 +1048,7 @@ def _enqueue_segments(
             if b_pairs + block_len > QUERY_CHUNK_ITEMS and b_blocks:
                 flush_cb()
                 b_pairs = 0
-            b_targets.append((seg_hits, segment))
+            b_targets.append((seg_hits, segment, line))
             b_p.append(p_vec)
             b_q.append(q_vec)
             b_len.append(length)
@@ -1032,8 +1064,7 @@ def _stream_long_line(
     streamline_id: int,
     storage: _Tables,
     counts: np.ndarray,
-    locator,
-    vtk_ids,
+    candidates,
     cancel_check: Callable[[], bool] | None,
 ) -> bool:
     active: list[_Interval] = []
@@ -1049,7 +1080,7 @@ def _stream_long_line(
             lengths = np.linalg.norm(np.diff(block, axis=0), axis=1).tolist()
         block_pts = block.tolist()
         seg_hits: dict[int, list[_Hit]] = {}
-        b_targets: list[tuple[dict[int, list[_Hit]], int]] = []
+        b_targets: list[tuple[dict[int, list[_Hit]], int, np.ndarray]] = []
         b_p: list[Sequence[float]] = []
         b_q: list[Sequence[float]] = []
         b_len: list[float] = []
@@ -1068,13 +1099,13 @@ def _stream_long_line(
 
         _enqueue_segments(
             geometry,
+            line,
             block,
             block_pts,
             lengths,
             start,
             seg_hits,
-            locator,
-            vtk_ids,
+            candidates,
             b_targets,
             b_p,
             b_q,
@@ -1136,18 +1167,15 @@ def map_intersections(
     """
     validate_query(geometry, request, streamlines, "surface_intersections")
     _check_cancel(cancel_check)
-    from vtkmodules.vtkCommonCore import vtkIdList
-
     storage = _Tables(output_directory)
     counts = np.zeros(len(Event), dtype=np.int64)
     support = _SupportIndex(geometry)
-    locator = geometry.get_locator()
-    vtk_ids = vtkIdList()
+    candidates = SegmentCandidates(geometry, cancel_check)
     invalid_row = empty_records(1, INTERSECTION_DTYPE)[0]
     invalid_row["class"] = Event.INVALID
     valid = crossing_streamlines = 0
 
-    b_targets: list[tuple[dict[int, list[_Hit]], int]] = []
+    b_targets: list[tuple[dict[int, list[_Hit]], int, np.ndarray]] = []
     b_p: list[Sequence[float]] = []
     b_q: list[Sequence[float]] = []
     b_len: list[float] = []
@@ -1220,12 +1248,12 @@ def map_intersections(
         b_pairs = _enqueue_segments(
             geometry,
             block,
+            block,
             line_pts,
             lengths,
             0,
             seg_hits,
-            locator,
-            vtk_ids,
+            candidates,
             b_targets,
             b_p,
             b_q,
@@ -1266,8 +1294,7 @@ def map_intersections(
                     sid,
                     storage,
                     counts,
-                    locator,
-                    vtk_ids,
+                    candidates,
                     cancel_check,
                 )
             )

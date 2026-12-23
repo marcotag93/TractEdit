@@ -49,18 +49,10 @@ def _label(text: str = "") -> QLabel:
     return label
 
 
-def _summary_table(title: str, rows: list[tuple[str, str]]) -> str:
-    heading = (
-        f'<tr><td colspan="2"><b>{escape(title)}</b></td></tr>' if title else ""
-    )
-    cells = "".join(
-        f'<tr><td>{escape(name)}</td><td align="right">{escape(value)}</td></tr>'
-        for name, value in rows
-    )
-    return (
-        '<table width="100%" cellspacing="0" cellpadding="1">'
-        + heading + cells + '</table>'
-    )
+def _summary_lines(title: str, rows: list[tuple[str, str]]) -> str:
+    lines = [f"<b>{escape(title)}</b>"] if title else []
+    lines.extend(f"{escape(name)}: {escape(value)}" for name, value in rows)
+    return "<br>".join(lines)
 
 
 class SurfaceMappingPanel(QWidget):
@@ -246,9 +238,12 @@ class SurfaceMappingPanel(QWidget):
         row(root, self.run_button)
         self._cancel_row = row(root, self.cancel_button)
         row(root, self.status_label)
+        row(root, self.export_button)
+        row(root, self.remove_button)
         result = group(root, "Results")
         row(result, self.visibility_label)
         row(result, self.result_header)
+        row(group(result, "Summary"), self.result_label)
         for mode, label in self.method_results.items():
             row(group(result, METHODS[mode]), label)
         row(group(result, "Sampling"), self.sampling_label)
@@ -278,7 +273,7 @@ class SurfaceMappingPanel(QWidget):
             while parent is not None:
                 depth += 1
                 parent = parent.parent()
-            width = max(100, tree.viewport().width() - (depth + 1) * tree.indentation() - 8)
+            width = max(1, tree.viewport().width() - (depth + 1) * tree.indentation() - 8)
             layout = host.layout()
             height = (
                 layout.totalHeightForWidth(width)
@@ -352,7 +347,7 @@ class SurfaceMappingPanel(QWidget):
             ),
             scope=self.scope_combo.currentData(),
             max_distance_mm=(
-                float(self.distance_edit.text())
+                float(self.distance_edit.text().replace(",", "."))
                 if endpoint
                 else self._intersection_distance
             ),
@@ -582,7 +577,7 @@ class SurfaceMappingPanel(QWidget):
         )
         d = bundle.result.diagnostics
         sections = [
-            _summary_table("", [("Streamlines", f"{d.requested_streamlines:,}")])
+            _summary_lines("", [("Streamlines", f"{d.requested_streamlines:,}")])
         ]
         bundles = [bundle]
         if bundle.companion is not None:
@@ -620,8 +615,8 @@ class SurfaceMappingPanel(QWidget):
                     ("Invalid events", f"{diagnostics.invalid_events:,}"),
                 ]
                 marker_name = "Crossings + QC"
-            sections.append(_summary_table(METHODS[mode], rows))
-            self.method_results[mode].setText(_summary_table("", rows))
+            sections.append(_summary_lines(METHODS[mode], rows))
+            self.method_results[mode].setText(_summary_lines("", rows))
             markers.append((
                 marker_name, f"{len(part.marker_points):,} / {part.marker_count:,}"
             ))
@@ -630,11 +625,11 @@ class SurfaceMappingPanel(QWidget):
                     "Interval segments",
                     f"{len(part.overlap_points):,} / {part.overlap_segment_count:,}",
                 ))
-        sections.append(_summary_table("Markers · sample / total", markers))
-        self.sampling_label.setText(_summary_table("Sample / total", markers))
+        sections.append(_summary_lines("Markers · sample / total", markers))
+        self.sampling_label.setText(_summary_lines("Sample / total", markers))
         self.result_label.setText("<br>".join(sections))
         g = bundle.geometry.diagnostics
-        self.geometry_label.setText(_summary_table("Surface QC", [
+        self.geometry_label.setText(_summary_lines("Surface QC", [
             ("Valid triangles", f"{g.valid_triangles:,} / {g.derived_triangles:,}"),
             ("Degenerate", f"{g.degenerate_triangles:,}"),
             ("Boundary edges", f"{g.boundary_edges:,}"),

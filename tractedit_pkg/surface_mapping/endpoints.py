@@ -559,11 +559,12 @@ def map_endpoints(
         )
         assigned = block[block["status"] == EndpointStatus.ASSIGNED]
         rows = np.searchsorted(geometry.triangle_ids, assigned["triangle_id"])
-        np.add.at(
-            contributions,
-            geometry.triangles[rows].ravel(),
-            assigned["barycentric"].ravel(),
-        )
+        if len(rows):
+            vertices, inverse = np.unique(geometry.triangles[rows], return_inverse=True)
+            contributions[vertices] = np.bincount(
+                np.concatenate((np.arange(len(vertices)), inverse.ravel())),
+                weights=np.concatenate((contributions[vertices], assigned["barycentric"].ravel())),
+            )
     density_valid = geometry.vertex_areas_mm2 > 0
     density = np.full(len(contributions), np.nan)
     np.divide(

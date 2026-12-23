@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import numpy as np
-from PyQt6.QtCore import Qt, QThread
+from PyQt6.QtCore import Qt, QThread, QTimer
 from PyQt6.QtWidgets import QDialog
 
 from ... import file_io
@@ -20,6 +20,7 @@ from ...mesh.polylines import (
     validate_polylines,
 )
 from ...utils import ui_tree_transaction
+from ...workers import is_qt_deleted
 from .. import mesh_polyline_manager
 
 if TYPE_CHECKING:
@@ -27,6 +28,13 @@ if TYPE_CHECKING:
     from ...mesh.polyline_csv import PolylineCSVData
 
 logger = logging.getLogger(__name__)
+
+
+class _AutoMesh:
+    """Sentinel requesting automatic mesh resolution on polyline import."""
+
+
+_AUTO_MESH = _AutoMesh()
 
 
 class PolylineCSVThread(MeshLoaderThread):
@@ -48,6 +56,8 @@ class PolylineCSVThread(MeshLoaderThread):
         self.record = record
         self.options = options or {}
         self.extra_paths = extra_paths
+        self.after_export = None
+        self.export_succeeded = False
         self._csv_result: PolylineCSVData | list[PolylineCSVData] | bool | None = None
 
     def take_csv_result(self) -> PolylineCSVData | list[PolylineCSVData] | bool | None:
@@ -132,39 +142,109 @@ class PolylineIOMixin:
             else self.mw.mesh_layers.get(mesh_id)
         )
 
-    def can_import(self, mesh_id: str | None = None) -> bool:
+    def can_import(self, mesh_id: str | None | _AutoMesh = None) -> bool:
+        target_id = None if isinstance(mesh_id, _AutoMesh) else mesh_id
         return (
-            self._target(mesh_id) is not None
+            self._target(target_id) is not None
             and not self.active
             and not self.io_busy
             and self.mw.mesh_manager._can_mutate()
         )
 
-    def trigger_import(self, mesh_id: str | None = None) -> None:
-        from ...ui.polyline_csv_dialog import PolylineImportDialog
+    def _resolve_import_mesh(self) -> tuple[bool, str | None]:
+        mesh_layers = self.mw.mesh_layers
+        if not mesh_layers:
+            return True, None
+        tree = getattr(self.mw, "data_tree_widget", None)
+        items = tree.selectedItems() if tree is not None else []
+        selected_meshes: set[str] = set()
+        for item in items:
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if (
+                isinstance(data, dict)
+                and data.get("type")
+                in (
+                    "mesh",
+                    "mesh_polylines",
+                    "mesh_polyline",
+                    "mesh_polygons",
+                    "mesh_polygon",
+                )
+                and data.get("id") in mesh_layers
+            ):
+                selected_meshes.add(data["id"])
+            else:
+                selected_meshes.clear()
+                break
+        if len(selected_meshes) == 1:
+            return True, next(iter(selected_meshes))
+        if len(mesh_layers) == 1:
+            return True, next(iter(mesh_layers))
 
+        name_counts: dict[str, int] = {}
+        for layer in mesh_layers.values():
+            name = layer["display_name"]
+            name_counts[name] = name_counts.get(name, 0) + 1
+        top_level_label = "None (top-level Polylines)"
+        choices: dict[str, str | None] = {}
+        for identity, layer in mesh_layers.items():
+            name = layer["display_name"]
+            label = (
+                f"{name} [{identity[:8]}]"
+                if name_counts[name] > 1 or name == top_level_label
+                else name
+            )
+            choices[label] = identity
+        choices[top_level_label] = None
+        choice, accepted = mesh_polyline_manager.QInputDialog.getItem(
+            self.mw, "Import Polyline", "Associate with mesh:", list(choices), 0, False,
+        )
+        return (True, choices[choice]) if accepted else (False, None)
+
+    def trigger_import(self, mesh_id: str | None | _AutoMesh = _AUTO_MESH) -> None:
         if not self.can_import(mesh_id):
             return
-        self._request_generation += 1
-        request = self._request_generation
-        target = self._target(mesh_id)
         selected, _ = choose_input(
             mesh_polyline_manager.QFileDialog.getOpenFileNames, self.mw, "Import Polyline", "",
             "Polylines (*.csv *.txt *.vtp);;All files (*)",
         )
         if not selected:
             return
-        paths = tuple(selected)
+        self.import_paths(tuple(selected), mesh_id)
+
+    def import_paths(
+        self,
+        paths: tuple[str, ...] | list[str],
+        mesh_id: str | None | _AutoMesh = _AUTO_MESH,
+    ) -> None:
+        from ...ui.polyline_csv_dialog import PolylineImportDialog
+
+        paths = tuple(paths)
+        resolve_mesh = isinstance(mesh_id, _AutoMesh)
+        resolved_id: str | None = None if resolve_mesh else mesh_id
+        if not paths or not self.can_import(resolved_id):
+            return
+        self._request_generation += 1
+        request = self._request_generation
+        if resolve_mesh:
+            accepted, resolved_id = self._resolve_import_mesh()
+            if (
+                not accepted
+                or request != self._request_generation
+                or not self.can_import(resolved_id)
+            ):
+                return
+        target = self._target(resolved_id)
         dialog = PolylineImportDialog(self.mw, paths)
         try:
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             if (
                 request == self._request_generation
-                and self._target(mesh_id) is target
-                and self.can_import(mesh_id)
+                and self._target(resolved_id) is target
+                and self.can_import(resolved_id)
             ):
-                self.load_csv(paths[0], mesh_id, extra_paths=paths[1:], **dialog.options())
+                self.load_csv(paths[0], resolved_id, extra_paths=paths[1:], **dialog.options())
         finally:
             dialog.deleteLater()
 
@@ -187,6 +267,7 @@ class PolylineIOMixin:
     def _start_io(self, worker: mesh_polyline_manager.PolylineCSVThread, message: str) -> None:
         mw = self.mw
         dialog = mesh_polyline_manager.QProgressDialog(message, "Cancel", 0, 0, mw)
+        dialog.setWindowTitle("TractEdit")
         dialog.setWindowModality(Qt.WindowModality.NonModal)
         dialog.setMinimumDuration(0)
         dialog.setAutoClose(False)
@@ -247,6 +328,7 @@ class PolylineIOMixin:
                 self.mw.vtk_panel.update_status(
                     f"Polyline exported: {Path(worker.path).name}",
                 )
+                worker.export_succeeded = True
         except Exception as error:
             logger.exception("Could not publish polyline CSV")
             mesh_polyline_manager.QMessageBox.critical(self.mw, "Polyline I/O Error", str(error))
@@ -254,7 +336,7 @@ class PolylineIOMixin:
             worker.complete_result()
             self.mw.mesh_manager._close_progress(worker)
             if worker.finished_delivered:
-                file_io._release_finished_worker(self.mw, "_polyline_io_thread", worker)
+                self._retire_io(worker)
             self.mw._update_action_states()
 
     def _on_csv_error(self, error: str) -> None:
@@ -277,7 +359,23 @@ class PolylineIOMixin:
         worker.finished_delivered = True
         if not worker.has_pending_result:
             self.mw.mesh_manager._close_progress(worker)
+        self._retire_io(worker)
+
+    def _retire_io(self, worker):
         file_io._release_finished_worker(self.mw, "_polyline_io_thread", worker)
+        if (worker.after_export is not None and worker.export_succeeded
+                and self.mw._polyline_io_thread is None):
+            callback, worker.after_export = worker.after_export, None
+            generation = worker.generation
+
+            def continue_export():
+                if (
+                    not is_qt_deleted(self.mw)
+                    and self.mw._polyline_io_generation == generation
+                ):
+                    callback()
+
+            QTimer.singleShot(0, continue_export)
 
     def cancel_io(self, mesh_id: str | None = None, *, all_targets=False) -> None:
         self._request_generation += 1
@@ -415,12 +513,27 @@ class PolylineIOMixin:
             sources.append(self.mw.session_path)
         return sources
 
-    def export(self, mesh_id: str | None, identity: str) -> None:
+    def export_selected(self, keys):
+        records = iter([(key, self._record(*key)) for key in keys])
+
+        def export_next():
+            target = next(records, None)
+            if target is None or self.active or not self.mw.mesh_manager._can_mutate():
+                return
+            key, record = target
+            if record is not None and self._record(*key) is record:
+                self.export(*key, after_export=export_next)
+
+        export_next()
+
+    def export(self, mesh_id: str | None, identity: str, *, after_export=None) -> None:
         record = self._record(mesh_id, identity)
         if record is None or not self.mw.mesh_manager._can_mutate() or self.io_busy:
             return
         if "region" in record:
-            self.polygon_editor().export(self.mw.mesh_layers[mesh_id], record)
+            saved = self.polygon_editor().export(self.mw.mesh_layers[mesh_id], record)
+            if saved and after_export is not None:
+                QTimer.singleShot(0, after_export)
             return
         path, selected = mesh_polyline_manager.QFileDialog.getSaveFileName(
             self.mw,
@@ -484,6 +597,7 @@ class PolylineIOMixin:
                 path, mesh_id, self._target(mesh_id), record=snapshot, options=options,
             )
             worker.record_id = identity
+            worker.after_export = after_export
             self._start_io(worker, "Writing polyline coordinates...")
         except Exception as error:
             logger.exception("Could not export mesh polyline")

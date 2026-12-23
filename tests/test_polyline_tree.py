@@ -10,10 +10,9 @@ from tractedit_pkg.logic.mesh_polyline_manager import MeshPolylineManager
 
 
 @pytest.mark.parametrize(
-    "owner,label", [(None, "Standalone polylines"), ("mesh", "Polylines")]
+    "owner,label", [(None, "Polylines"), ("mesh", "Polylines")]
 )
-def test_polyline_group_appears_only_for_populated_owner(owner, label):
-    app = QApplication.instance() or QApplication([])
+def test_polyline_group_appears_only_for_populated_owner(qapp, owner, label):
     tree = QTreeWidget()
     records = []
     manager = SimpleNamespace(container=lambda mesh_id: records)
@@ -33,11 +32,10 @@ def test_polyline_group_appears_only_for_populated_owner(owner, label):
     assert trace.checkState(0) == Qt.CheckState.Checked
     assert not trace.icon(0).isNull()
     tree.close()
-    assert app is QApplication.instance()
+    assert qapp is QApplication.instance()
 
 
-def test_mesh_tree_separates_polylines_and_surface_polygons():
-    app = QApplication.instance() or QApplication([])
+def test_mesh_tree_separates_polylines_and_surface_polygons(qapp):
     tree = QTreeWidget()
     records = [
         {
@@ -72,4 +70,27 @@ def test_mesh_tree_separates_polylines_and_surface_polygons():
     assert tree.topLevelItemCount() == 1
     assert tree.topLevelItem(0).text(0) == "Surface polygons (1)"
     tree.close()
-    assert app is QApplication.instance()
+    assert qapp is QApplication.instance()
+
+
+def test_top_level_polyline_covert_info_uses_unified_polylines_label():
+    from tractedit_pkg.mesh.covert_info import build_target_info, format_target_plain
+
+    record = {
+        "id": "p1",
+        "name": "Trace A",
+        "color": (1.0, 0.0, 0.0),
+        "visible": True,
+        "points": [(0.0, 0.0, 0.0), (3.0, 4.0, 0.0)],
+    }
+    mw = SimpleNamespace(
+        mesh_layers={},
+        mesh_polyline_manager=SimpleNamespace(
+            _record=lambda mesh_id, item_id: record if mesh_id is None and item_id == "p1" else None,
+            actors={},
+        ),
+    )
+    target = build_target_info(mw, "standalone_polyline", None, "p1")
+    assert target is not None
+    assert target.hierarchy == ("Polylines",)
+    assert format_target_plain(target) == "Polyline: Trace A (Polylines)"

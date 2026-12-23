@@ -22,6 +22,8 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QWidget,
     QFileDialog,
+    QInputDialog,
+    QMenu,
     QMessageBox,
     QLabel,
     QStatusBar,
@@ -43,6 +45,8 @@ from PyQt6.QtGui import (
     QActionGroup,
     QIcon,
     QCloseEvent,
+    QDragEnterEvent,
+    QDropEvent,
     QPixmap,
 )
 from PyQt6.QtCore import QEvent, Qt, pyqtSlot, QTimer, QSettings
@@ -50,10 +54,23 @@ from PyQt6.QtCore import QEvent, Qt, pyqtSlot, QTimer, QSettings
 from . import file_io
 from . import SESSION_EXTENSION
 from . import odf_utils
-from .file_dialogs import choose_input
+from .file_dialogs import choose_input, nifti_save_path, remember_input_directory
+from .file_drop import (
+    MAX_RECENT_FILES,
+    RECENT_FILES_SETTINGS_KEY,
+    add_recent_path,
+    classify_dropped_paths,
+    is_supported_drop_path,
+    normalize_recent_paths,
+)
 from .render_batch import batch_render, request_render
 from .reference_grid import ReferenceGrid
-from .file_io.density_map import density_grid_from_points, density_image
+from .file_io.density_map import (
+    DensityCalculationCancelled,
+    density_grid_from_streamlines,
+    density_image_from_streamlines,
+)
+from .workers import run_bundle_calculation
 from .transactional_io import transactional_save
 from .utils import (
     ColorMode,
@@ -62,6 +79,7 @@ from .utils import (
     format_tuple,
     signals_blocked,
     DEFAULT_SELECTION_RADIUS,
+    MAX_STACK_LEVELS,
     TARGET_RENDER_COUNT,
 )
 from .visualization import VTKPanel
@@ -97,6 +115,7 @@ from .logic.mesh_polyline_manager import MeshPolylineManager
 from .logic.surface_mapping_manager import SurfaceMappingManager
 from .ui.update_notifier import UpdateNotifier
 from .ui.appimage_integration import AppImageIntegrationController
+from .ui.scene_hover import HOVER_INFO_SETTINGS_KEY, SceneHoverController
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +139,12 @@ class MainWindow(QMainWindow):
         # Initialize Streamline Data Variables
         self.tractogram_data: Optional["nib.streamlines.ArraySequence"] = None
         self._tractogram_data_version: int = 0
+        self.streamline_lengths_mm: Optional[np.ndarray] = None
+        self.authored_trx_groups = {}
+        self.deleted_trx_groups = set()
+        self.trx_group_filter = ()
+        self.trx_group_filter_ids = set()
+        self.length_bounds: Optional[tuple[Optional[float], Optional[float]]] = None
         self.streamline_bboxes: Optional[np.ndarray] = None
         self.visible_indices: Set[int] = set()
         self.original_trk_header: Optional[Dict[str, Any]] = (
@@ -137,6 +162,7 @@ class MainWindow(QMainWindow):
         self.scalar_data_per_point: Optional[
             Dict[str, "nib.streamlines.ArraySequence"]
         ] = None  # Dictionary: {scalar_name: [scalar_array_sl0, ...]}
+        self.sampled_scalar_names = set()
         self.data_per_streamline: Optional[Dict[str, np.ndarray]] = None
         self.scalar_display: Optional[dict] = None
         self.active_scalar_name: Optional[str] = (
@@ -155,24 +181,34 @@ class MainWindow(QMainWindow):
             DEFAULT_SELECTION_RADIUS  # Radius for sphere selection
         )
         self.render_stride: int = 1  # 1 = Show all, 100 = Show 1%
+        self.render_skip_percent = 0
         self._skip_user_disabled: bool = False  # User explicitly turned off skip
+        self._skip_user_override: bool = False  # User manually configured skip
         self.bundle_opacity: float = 1.0  # Default to 1.0
         self.image_opacity: float = 1.0
 
         # Dirty tracking for actor rebuild optimization
         self._visibility_version: int = 0
         self._last_visibility_version: int = -1
-        self._last_render_stride: int = 1
+        self._last_render_sampling = (1, 0)
         self._last_color_mode: Optional[ColorMode] = None
         self._last_active_scalar: Optional[str] = None
         self._last_tube_mode: bool = False
         self._last_bundle_opacity: float = 1.0
+        self._last_width_scale: float = 1.0
         self.roi_opacities: Dict[str, float] = {}
 
         # Background thread references (for cleanup)
         self._loader_thread: Optional[Any] = None
         self._image_loader_thread: Optional[Any] = None
         self._medoid_thread: Optional[Any] = None
+        self._tdi_thread: Optional[Any] = None
+        self._crop_thread: Optional[Any] = None
+        self._roi_intersection_thread: Optional[Any] = None
+        self._odf_load_worker: Optional[Any] = None
+        self._sample_map_worker: Optional[Any] = None
+        self._cortical_overlay_worker: Optional[Any] = None
+        self._connectome_worker: Optional[Any] = None
         self._mesh_loader_thread: Optional[Any] = None
         self._mesh_texture_thread: Optional[Any] = None
         self._mesh_overlay_thread: Optional[Any] = None
@@ -181,17 +217,33 @@ class MainWindow(QMainWindow):
         self._bundle_load_generation = 0
         self._image_load_generation = 0
         self._medoid_generation = 0
+        self._tdi_thread_generation = 0
+        self._crop_thread_generation = 0
+        self._roi_intersection_thread_generation = 0
+        self._odf_load_worker_generation = 0
+        self._sample_map_worker_generation = 0
+        self._cortical_overlay_worker_generation = 0
+        self._connectome_worker_generation = 0
         self._mesh_load_generation = 0
         self._polyline_io_thread = None
         self._polyline_io_generation = 0
         self._polyline_preview_thread = None
         self._polyline_preview_generation = 0
+        self._polygon_thread: Optional[Any] = None
+        self._polygon_generation = 0
         self._mesh_texture_generation = 0
         self._mesh_overlay_generation = 0
         self._mesh_commit_active = False
         self._shutdown_requested = False
+        self._pending_update_handoff: Optional[Any] = None
         self.session_path: Optional[str] = None
         self._session_busy = False
+        self._dirty: bool = False
+        self._clean_undo_offset: Optional[int] = 0
+        self.recent_files: List[str] = []
+        self._pending_drop_bundle: Optional[str] = None
+        self._pending_drop_meshes: List[str] = []
+        self._pending_drop_polylines: List[str] = []
         self._session_source_associations: Dict[str, Any] = {}
         self._session_deferred_odf = False
         self._session_deferred_odf_owner = None
@@ -201,7 +253,7 @@ class MainWindow(QMainWindow):
         self.anatomical_image_path: Optional[str] = None
         self.anatomical_image_data: Optional[np.ndarray] = None  # Numpy array
         self.anatomical_image_affine: Optional[np.ndarray] = None  # 4x4 numpy array
-        self.anatomical_mmap_image: Optional["file_io.MemoryMappedImage"] = None
+        self.anatomical_mmap_image: Optional["file_io.AnatomicalImageMetadata"] = None
         self.anatomical_reference_grid: Optional[ReferenceGrid] = None
 
         # Unified Undo/Redo Stacks (all operations - streamlines and ROI)
@@ -209,7 +261,7 @@ class MainWindow(QMainWindow):
         self.unified_redo_stack: List[Dict[str, Any]] = []
 
         # View State
-        self.current_color_mode: ColorMode = ColorMode.DEFAULT
+        self.current_color_mode: ColorMode = ColorMode.ORIENTATION
         self.bundle_is_visible: bool = True
         self.image_is_visible: bool = True
         self.roi_visibility: Dict[str, bool] = {}
@@ -234,6 +286,7 @@ class MainWindow(QMainWindow):
         self.odf_affine: Optional[np.ndarray] = None
         self.odf_path: Optional[str] = None
         self.odf_sh_order: int = 0
+        self.odf_basis_type = "tournier07"
         self.odf_sphere = None
         self.odf_basis_matrix = None
         self.odf_tunnel_sphere = None  # Lower-res sphere for tunnel display
@@ -248,6 +301,7 @@ class MainWindow(QMainWindow):
         self.parcellation_affine: Optional[np.ndarray] = None
         self.parcellation_path: Optional[str] = None
         self.parcellation_labels: Dict[int, str] = {}  # Label ID -> Region name
+        self.custom_atlas_colors: Dict[int, Tuple[int, int, int, int]] = {}
 
         # Data Panel / Dock Widget
         self.data_dock_widget: Optional[QDockWidget] = None
@@ -272,7 +326,7 @@ class MainWindow(QMainWindow):
         self.ras_coordinate_label: Optional[QLabel] = None
 
         # ROI Logic State
-        self.roi_states: Dict[str, Dict[str, bool]] = {}
+        self.roi_states: Dict[str, Dict[str, bool | str | int]] = {}
         self.roi_intersection_cache: Dict[str, Set[int]] = {}
         self.roi_highlight_indices: Set[int] = set()
         self.manual_visible_indices: Set[int] = (
@@ -320,6 +374,8 @@ class MainWindow(QMainWindow):
         self.load_bg_image_action: Optional[QAction] = None
         self.load_odf_action: Optional[QAction] = None
         self.view_odf_tunnel_action: Optional[QAction] = None
+        self.view_odf_slices_action: Optional[QAction] = None
+        self.odf_grid_menu: Optional[QMenu] = None
         self.load_parcellation_action: Optional[QAction] = None
         self.view_parcellation_action: Optional[QAction] = None
         self.close_bundle_action: Optional[QAction] = None
@@ -336,11 +392,17 @@ class MainWindow(QMainWindow):
         self.screenshot_action: Optional[QAction] = None
         self.export_html_action: Optional[QAction] = None
         self.save_density_map_action: Optional[QAction] = None
+        self.quick_save_session_action: Optional[QAction] = None
         self.exit_action: Optional[QAction] = None
+        self.import_menu: Optional[QMenu] = None
+        self.export_menu: Optional[QMenu] = None
+        self.clear_menu: Optional[QMenu] = None
+        self.recent_files_menu: Optional[QMenu] = None
 
         # Actions — Edit menu
         self.undo_action: Optional[QAction] = None
         self.redo_action: Optional[QAction] = None
+        self.invert_select_action: Optional[QAction] = None
 
         # Actions — View / Geometry
         self.geo_lines_action: Optional[QAction] = None
@@ -350,16 +412,20 @@ class MainWindow(QMainWindow):
         # Actions — View / Coloring
         self.color_default_action: Optional[QAction] = None
         self.color_orientation_action: Optional[QAction] = None
+        self.color_local_tangent_action: Optional[QAction] = None
         self.color_scalar_action: Optional[QAction] = None
         self.coloring_action_group: Optional[QActionGroup] = None
 
-        # Actions — Commands menu
+        # Actions — Analysis & Selection
         self.calc_centroid_action: Optional[QAction] = None
         self.calc_medoid_action: Optional[QAction] = None
         self.compute_connectivity_action: Optional[QAction] = None
+        self.recalc_parcellation_action: Optional[QAction] = None
+        self.open_surface_mapping_action: Optional[QAction] = None
         self.clear_select_action: Optional[QAction] = None
         self.delete_select_action: Optional[QAction] = None
         self.reset_camera_action: Optional[QAction] = None
+        self.hover_info_action: Optional[QAction] = None
         self.increase_radius_action: Optional[QAction] = None
         self.decrease_radius_action: Optional[QAction] = None
         self.hide_sphere_action: Optional[QAction] = None
@@ -372,6 +438,8 @@ class MainWindow(QMainWindow):
         self.auto_fill_action: Optional[QAction] = None
 
         # Actions — Help / Data panel
+        self.documentation_action: Optional[QAction] = None
+        self.cite_action: Optional[QAction] = None
         self.about_action: Optional[QAction] = None
         self.toggle_data_panel_action: Optional[QAction] = None
 
@@ -402,11 +470,13 @@ class MainWindow(QMainWindow):
         self.vtk_panel: Optional[Any] = None  # VTKPanel (imported lazily)
 
         # Window Properties
-        self.setWindowTitle("TractEdit GUI - Interactive Editor")
+        self._update_window_title()
         self.setMinimumSize(800, 600)
+        self.setAcceptDrops(True)
 
         # Settings
         self.auto_fill_voxels: bool = False
+        self.hover_info_3d_enabled: bool = True
         self.settings = QSettings("TractEdit", "TractEdit")
         self.update_notifier = UpdateNotifier(self)
         self.appimage_integration = AppImageIntegrationController(self)
@@ -428,6 +498,7 @@ class MainWindow(QMainWindow):
         self.mesh_manager = MeshManager(self)
         self.mesh_polyline_manager = MeshPolylineManager(self)
         self.surface_mapping_manager = SurfaceMappingManager(self)
+        self.scene_hover_controller = SceneHoverController(self)
 
         # Setup UI Components
         self.actions_manager.create_actions()
@@ -437,6 +508,8 @@ class MainWindow(QMainWindow):
         self.toolbars_manager.create_scalar_toolbar()
         self.toolbars_manager.setup_status_bar()
         self.toolbars_manager.setup_central_widget()  # This creates the VTKPanel
+        self.scene_hover_controller.attach_vtk_widget(self.vtk_panel.vtk_widget)
+        self.scene_hover_controller.attach_tree(self.data_tree_widget)
         self.vtk_panel.vtk_widget.installEventFilter(self.mesh_polyline_manager)
 
         # Initialize theme after all UI components are created
@@ -599,13 +672,15 @@ class MainWindow(QMainWindow):
         self.skip_spinbox.setEnabled(checked)
 
         if checked:
-            # User re-enabled skip — clear the override so auto-calc works
             self._skip_user_disabled = False
+            self._skip_user_override = True
             self._on_skip_changed()
         else:
             # User explicitly disabled skip — remember the override
             self._skip_user_disabled = True
+            self._skip_user_override = False
             self.render_stride = 1
+            self.render_skip_percent = 0
             if self.vtk_panel:
                 self.vtk_panel.update_main_streamlines_actor()
 
@@ -616,10 +691,12 @@ class MainWindow(QMainWindow):
         if not self.skip_checkbox.isChecked():
             return
 
+        self._skip_user_override = True
         value = self.skip_spinbox.value()
 
         percent_shown = 100 - value
         self.render_stride = max(1, int(100 / percent_shown))
+        self.render_skip_percent = value
 
         # Update VTK
         if self.vtk_panel:
@@ -642,8 +719,8 @@ class MainWindow(QMainWindow):
         if not self.tractogram_data:
             return
 
-        # Respect user's explicit decision to disable skip
-        if self._skip_user_disabled:
+        # Respect manual skip settings until reset or threshold override
+        if self._skip_user_disabled or getattr(self, "_skip_user_override", False):
             return
 
         visible_count = len(self.visible_indices)
@@ -651,12 +728,7 @@ class MainWindow(QMainWindow):
         # Block signals to prevent VTK updates while adjusting widgets
         with signals_blocked(self.skip_checkbox, self.skip_spinbox):
             if visible_count > TARGET_RENDER_COUNT:
-                # Calculate how many we want to KEEP (ratio)
-                keep_ratio = TARGET_RENDER_COUNT / visible_count
-
-                # Convert to percentage to SKIP
-                # Example: 100k fibers. Target 20k. Keep 0.2. Skip 0.8 (80%)
-                skip_percent = int((1.0 - keep_ratio) * 100)
+                skip_percent = 100 - TARGET_RENDER_COUNT * 100 // visible_count
 
                 # Clamp between 0 and 99
                 skip_percent = max(0, min(99, skip_percent))
@@ -667,6 +739,7 @@ class MainWindow(QMainWindow):
 
                 # Update internal stride variable manually
                 self.render_stride = max(1, int(100 / (100 - skip_percent)))
+                self.render_skip_percent = skip_percent
 
                 if (update_actor or notify) and self.vtk_panel:
                     self.vtk_panel.update_status(
@@ -678,6 +751,7 @@ class MainWindow(QMainWindow):
                 self.skip_spinbox.setEnabled(False)
                 self.skip_spinbox.setValue(0)
                 self.render_stride = 1
+                self.render_skip_percent = 0
 
         # Trigger Visual Update
         if update_actor and self.vtk_panel:
@@ -687,6 +761,17 @@ class MainWindow(QMainWindow):
     def _on_opacity_slider_changed(self, value: int) -> None:
         """Updates opacity. Delegates to DataPanelManager."""
         self.data_panel_manager.on_opacity_slider_changed(value)
+
+    @property
+    def current_drawing_roi(self) -> Optional[str]:
+        return self._current_drawing_roi
+
+    @current_drawing_roi.setter
+    def current_drawing_roi(self, path: Optional[str]) -> None:
+        self._current_drawing_roi = path
+        panel = getattr(self, "data_panel_manager", None)
+        if panel is not None and hasattr(panel, "active_roi"):
+            panel.show_drawing_target(path)
 
     def _update_initial_status(self) -> None:
         """Sets the initial status message in the VTK panel."""
@@ -747,25 +832,12 @@ class MainWindow(QMainWindow):
             self._sync_parcellation_toggle_state(False)
             return
 
-        if self.parcellation_region_actors or getattr(
-            self, "_session_deferred_regions", {}
-        ):
-            cache_current = (
-                self.connectivity_manager.is_parcellation_overlay_cache_current()
-            )
-            if cache_current:
-                shown = self.connectivity_manager._show_parcellation_actors()
-                self._sync_parcellation_toggle_state(shown is not False)
-            elif self.connectivity_manager.create_parcellation_overlay():
-                self._sync_parcellation_toggle_state(True)
-            else:
-                self._sync_parcellation_toggle_state(False)
+        if self.connectivity_manager.is_parcellation_overlay_cache_current():
+            shown = self.connectivity_manager._show_parcellation_actors()
+            self._sync_parcellation_toggle_state(shown is not False)
         else:
-            self._sync_parcellation_toggle_state(False)
-            if self.parcellation_data is not None:
-                self.vtk_panel.update_status(
-                    "Use 'Calculate Intersection' to create the overlay"
-                )
+            shown = self.connectivity_manager.create_parcellation_overlay()
+            self._sync_parcellation_toggle_state(shown)
 
     def _sync_parcellation_toggle_state(self, checked: bool) -> None:
         """Syncs the parcellation toggle state between menu and data panel."""
@@ -845,10 +917,13 @@ class MainWindow(QMainWindow):
         manager = getattr(self, "data_panel_manager", None)
         if manager is not None:
             manager.tractogram_data.update_visible_count()
+            if not manager.length_filter.isHidden():
+                manager.length_filter.visible_count.setText(
+                    f"{len(self.visible_indices):,} visible"
+                )
         if not self.data_info_label:  # Check if label exists
             return
-        bundle_text = "Bundle: None"
-        image_text = "Image: None"
+        parts = []
 
         # Streamline Info
         if self.tractogram_data is not None:
@@ -901,7 +976,7 @@ class MainWindow(QMainWindow):
             ):
                 order = header["voxel_order"]
 
-            bundle_text = (
+            parts.append(
                 f"Bundle: {filename}{file_type_info} | #: {count} | Dim={dims_str} | "
                 f"VoxSize={vox_str} | Order={order}{scalar_info}"
             )
@@ -920,30 +995,26 @@ class MainWindow(QMainWindow):
             )
             shape_str = format_tuple(image_shape, precision=0)
             image_text = f"Image: {filename} | Shape={shape_str}"
-            image_text += self._image_volume_label()
+            parts.append(image_text + self._image_volume_label())
 
-        # ROI Info
-        roi_text = ""
         if self.roi_layers:
-            roi_text = f" | ROIs: {len(self.roi_layers)}"
+            parts.append(f"ROIs: {len(self.roi_layers)}")
+        if self.mesh_layers:
+            parts.append(f"Meshes: {len(self.mesh_layers)}")
+        if self.standalone_polylines:
+            parts.append(f"Polylines: {len(self.standalone_polylines)}")
+        if self.odf_data is not None:
+            parts.append(f"ODF: {os.path.basename(self.odf_path or 'Loaded ODF')}")
+        if self.parcellation_data is not None:
+            parts.append(f"Parcellation: {os.path.basename(self.parcellation_path or 'Loaded atlas')}")
 
-        # Combine and Set
-        separator = (
-            " || "
-            if self.tractogram_data is not None
-            and self.anatomical_image_data is not None
-            else " | "
-        )
-        if self.tractogram_data is None and self.anatomical_image_data is None:
-            final_text = " No data loaded "
-        elif self.tractogram_data is not None and self.anatomical_image_data is None:
-            final_text = f" {bundle_text} "
-        elif self.tractogram_data is None and self.anatomical_image_data is not None:
-            final_text = f" {image_text} "
-        else:
-            final_text = f" {bundle_text}{separator}{image_text}{roi_text} "
-
-        self.data_info_label.setText(final_text)
+        summary = " || ".join(parts) or "No data loaded"
+        self.data_info_label.setText(f" {summary} ")
+        self.data_info_label.setToolTip(summary)
+        instructions = getattr(self.vtk_panel, "instruction_text_actor", None)
+        if instructions is not None:
+            instructions.SetVisibility(self.tractogram_data is not None)
+        self._update_window_title()
 
     def _update_data_panel_display(self) -> None:
         """Schedules a debounced data panel rebuild. Delegates to DataPanelManager."""
@@ -955,6 +1026,7 @@ class MainWindow(QMainWindow):
         self.data_panel_manager.perform_data_panel_update(
             refresh_selection=refresh_selection
         )
+        self._update_bundle_info_display()
 
     def changeEvent(self, event: QEvent) -> None:
         if event.type() in (QEvent.Type.StyleChange, QEvent.Type.PaletteChange):
@@ -990,6 +1062,132 @@ class MainWindow(QMainWindow):
     def _perform_reset_camera(self) -> None:
         """Resets camera. Delegates to StateManager."""
         self.state_manager.perform_reset_camera()
+
+    @pyqtSlot()
+    def _perform_invert_selection(self) -> None:
+        """Inverts the current streamline selection."""
+        if self.vtk_panel and getattr(self.vtk_panel, "selection_manager", None):
+            self.vtk_panel.selection_manager.invert_selection()
+
+    @pyqtSlot()
+    def _trigger_open_surface_mapping(self) -> None:
+        """Open Tractography Mapping for the selected or active mesh."""
+        if not self.mesh_layers or self._session_busy or self._shutdown_requested:
+            return
+        mesh_id = None
+        items = self.data_tree_widget.selectedItems() if self.data_tree_widget else []
+        if len(items) == 1:
+            data = items[0].data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(data, dict) and data.get("type") == "mesh":
+                candidate = data.get("id")
+                if candidate in self.mesh_layers:
+                    mesh_id = candidate
+        if mesh_id is None:
+            inspected = getattr(self.data_panel_manager, "inspected_mesh_id", None)
+            if inspected in self.mesh_layers:
+                mesh_id = inspected
+        if mesh_id is None:
+            active_mapped = getattr(self.surface_mapping_manager, "mesh_id", None)
+            if active_mapped in self.mesh_layers:
+                mesh_id = active_mapped
+        if mesh_id is None:
+            if len(self.mesh_layers) == 1:
+                mesh_id = next(iter(self.mesh_layers))
+            else:
+                ordered = list(self.mesh_layers.items())
+                labels = [
+                    f"{layer['display_name']} [{key[:6]}]"
+                    if sum(
+                        other["display_name"] == layer["display_name"]
+                        for other in self.mesh_layers.values()
+                    )
+                    > 1
+                    else layer["display_name"]
+                    for key, layer in ordered
+                ]
+                chosen, ok = QInputDialog.getItem(
+                    self,
+                    "Surface Mapping",
+                    "Select surface mesh:",
+                    labels,
+                    0,
+                    False,
+                )
+                if not ok or chosen not in labels:
+                    return
+                mesh_id = ordered[labels.index(chosen)][0]
+        self.surface_mapping_manager.open_panel(mesh_id)
+
+    def _update_window_title(self) -> None:
+        """Update window title and native modified indicator."""
+        base = "TractEdit GUI - Interactive Editor"
+        path = (
+            getattr(self, "session_path", None)
+            or getattr(self, "original_trk_path", None)
+            or getattr(self, "anatomical_image_path", None)
+            or getattr(self, "parcellation_path", None)
+            or getattr(self, "odf_path", None)
+        )
+        if not path:
+            mesh = next(iter(getattr(self, "mesh_layers", {}).values()), {})
+            path = mesh.get("path") or next(iter(getattr(self, "roi_layers", {})), None)
+        if not path:
+            line = next(iter(getattr(self, "standalone_polylines", [])), {})
+            path = line.get("source_path") or line.get("name")
+        if path:
+            title = f"{base} — {os.path.basename(path)}[*]"
+        else:
+            title = f"{base}[*]"
+        self.setWindowTitle(title)
+        self.setWindowModified(bool(getattr(self, "_dirty", False)))
+
+    def _has_workspace_data(self) -> bool:
+        """Return True if any scientific or annotation data is loaded."""
+        return (
+            self.tractogram_data is not None
+            or self.anatomical_image_data is not None
+            or bool(self.roi_layers)
+            or self.parcellation_data is not None
+            or self.odf_data is not None
+            or bool(self.mesh_layers)
+            or bool(self.standalone_polylines)
+        )
+
+    def _mark_dirty(self) -> None:
+        """Mark the workspace as having unsaved non-undoable changes."""
+        self._clean_undo_offset = None
+        if not self._dirty:
+            self._dirty = True
+            self._update_window_title()
+
+    def _mark_clean(self) -> None:
+        """Mark the current workspace state as saved/clean."""
+        self._clean_undo_offset = 0
+        self._dirty = False
+        self._update_window_title()
+
+    def _record_undoable_edit(self) -> None:
+        """Advance dirty tracking after pushing an undoable action."""
+        if self._clean_undo_offset is not None:
+            if self._clean_undo_offset < 0:
+                self._clean_undo_offset = None
+            else:
+                self._clean_undo_offset += 1
+                if self._clean_undo_offset > MAX_STACK_LEVELS:
+                    self._clean_undo_offset = None
+        new_dirty = self._clean_undo_offset != 0
+        if new_dirty != self._dirty:
+            self._dirty = new_dirty
+            self._update_window_title()
+
+    def _record_history_step(self, *, undo: bool) -> None:
+        """Sync dirty state when replaying undo/redo history."""
+        if self._clean_undo_offset is not None:
+            self._clean_undo_offset += -1 if undo else 1
+        new_dirty = self._clean_undo_offset != 0
+        if new_dirty != self._dirty:
+            self._dirty = new_dirty
+            self._update_window_title()
 
     # View Action Logic
     @pyqtSlot(object)
@@ -1040,6 +1238,17 @@ class MainWindow(QMainWindow):
             # Reset streamline data state
             self.tractogram_data = None
             self._tractogram_data_version += 1
+            self.streamline_lengths_mm = None
+            self.authored_trx_groups = {}
+            self.deleted_trx_groups = set()
+            self.trx_group_filter = ()
+            self.trx_group_filter_ids = set()
+            self.length_bounds = None
+            self._skip_user_override = False
+            if getattr(self, "roi_manager", None) is not None:
+                self.roi_manager._length_filter_cache = None
+            if getattr(self, "_length_worker", None) is not None:
+                self._length_worker.cancel()
             self.streamline_bboxes = None
             self.manual_visible_indices = set()
             self.visible_indices = set()
@@ -1049,18 +1258,24 @@ class MainWindow(QMainWindow):
             self.tractogram_reference_grid = None
             self.original_trk_path = None
             self.original_file_extension = None
+            assoc_cache = getattr(self, "_session_source_associations", None)
+            if isinstance(assoc_cache, dict):
+                assoc_cache.pop("tractogram", None)
 
             # Close TRX memmap file reference (releases temp directory)
             self._close_trx_file()
 
             self.scalar_data_per_point = None
+            self.sampled_scalar_names = set()
             self.data_per_streamline = None
             self.active_scalar_name = None
             self.scalar_display = None
             (getattr(self, "odf_manager", None) or ODFManager(self)).reset_odf_state()
             retain_polyline_history(self)
+            if getattr(self, "session_path", None):
+                self._mark_dirty()
             self.current_color_mode = ColorMode.ORIENTATION
-            self.color_default_action.setChecked(True)
+            self.color_orientation_action.setChecked(True)
             self.scalar_range_initialized = False
             if self.scalar_toolbar:
                 self.scalar_toolbar.setVisible(False)
@@ -1072,6 +1287,12 @@ class MainWindow(QMainWindow):
 
             # Update VTK
             if self.vtk_panel:
+                sl_mgr = getattr(self.vtk_panel, "streamlines_manager", None)
+                if sl_mgr is not None:
+                    sl_mgr.width_scale = 1.0
+                    sl_mgr.slab_axis = None
+                    sl_mgr.slab_half_width = 2.0
+                    sl_mgr.update_slab()
                 self.vtk_panel.update_main_streamlines_actor()  # Should remove streamline actor
                 status_msg = (
                     "Bundle closed."
@@ -1110,6 +1331,7 @@ class MainWindow(QMainWindow):
                 return
             if anat_path:
                 if os.path.exists(anat_path):
+                    remember_input_directory(self.settings, anat_path)
                     logger.info(f"Loading initial anatomical image: {anat_path}")
                     # Clear existing ROIs/Image if any
                     self._trigger_clear_anatomical_image(notify=False)
@@ -1122,9 +1344,12 @@ class MainWindow(QMainWindow):
                     logger.error(f"Anatomical image path not found: {anat_path}")
 
             if bundle_path and str(bundle_path).lower().endswith(".obj"):
+                if os.path.isfile(bundle_path):
+                    remember_input_directory(self.settings, bundle_path)
                 self.mesh_manager.load(bundle_path)
             elif bundle_path:
                 if os.path.exists(bundle_path):
+                    remember_input_directory(self.settings, bundle_path)
                     logger.info(f"Loading initial bundle: {bundle_path}")
                     self.scalar_range_initialized = False
                     if self.scalar_toolbar:
@@ -1256,10 +1481,17 @@ class MainWindow(QMainWindow):
 
         SessionManager(self).open(path)
 
+    @pyqtSlot()
     def _save_session(self) -> None:
         from .logic.session_manager import SessionManager
 
         SessionManager(self).save()
+
+    @pyqtSlot()
+    def _quick_save_session(self) -> None:
+        from .logic.session_manager import SessionManager
+
+        SessionManager(self).save(quick=True)
 
     def _trigger_load_mesh(self) -> None:
         parent_id = None
@@ -1277,7 +1509,14 @@ class MainWindow(QMainWindow):
     @pyqtSlot()
     def _trigger_save_streamlines(self) -> None:
         """Wrapper to call the streamline save function from file_io."""
+        vtk_panel = getattr(self, "vtk_panel", None)
+        if vtk_panel is not None and hasattr(vtk_panel, "update_radius_actor"):
+            vtk_panel.update_radius_actor(visible=False)
         file_io.save_streamlines_file(self)
+
+    @pyqtSlot()
+    def _trigger_save_selected(self) -> None:
+        file_io.save_streamlines_file(self, selected_only=True)
 
     @pyqtSlot()
     def _trigger_save_density_map(self) -> None:
@@ -1320,14 +1559,9 @@ class MainWindow(QMainWindow):
                 affine = reference_grid.affine
                 shape = reference_grid.shape
 
-        def visible_points():
-            streamlines = [
-                sl for i in self.visible_indices
-                if (sl := self.tractogram_data[i]) is not None and len(sl)
-            ]
-            return np.concatenate(streamlines, axis=0) if streamlines else None
+        visible_snapshot = set(self.visible_indices)
+        tractogram_data = self.tractogram_data
 
-        points = None
         # Priority C: Compute Bounding Box (Fallback)
         # If no reference is found, we create a 1mm isotropic grid around the bundle
         if affine is None or shape is None:
@@ -1335,15 +1569,33 @@ class MainWindow(QMainWindow):
             QApplication.processEvents()
 
             try:
-                points = visible_points()
-                if points is None:
+                bounds_result = run_bundle_calculation(
+                    self,
+                    "Calculating density grid from bounds...",
+                    "_tdi_thread",
+                    lambda is_cancelled: (
+                        "ok",
+                        density_grid_from_streamlines(
+                            tractogram_data,
+                            visible_snapshot,
+                            provenance="synthetic:tdi-bounds",
+                            cancel_check=is_cancelled,
+                        ),
+                    ),
+                    cancellable=True,
+                )
+                if bounds_result is None:
+                    self.vtk_panel.update_status("Density map cancelled.")
+                    return
+                reference_grid = bounds_result[1]
+                if reference_grid is None:
                     QMessageBox.warning(self, "Error", "No visible streamlines to map.")
                     return
-                reference_grid = density_grid_from_points(
-                    points, provenance="synthetic:tdi-bounds"
-                )
 
-            except (ValueError, IndexError, TypeError) as e:
+            except DensityCalculationCancelled:
+                self.vtk_panel.update_status("Density map cancelled.")
+                return
+            except (ValueError, IndexError, TypeError, MemoryError) as e:
                 logger.error(f"Error computing bounds: {e}")
                 self.vtk_panel.update_status("Error computing density bounds.")
                 return
@@ -1356,29 +1608,49 @@ class MainWindow(QMainWindow):
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Save Density Map", default_filename, "NIfTI Files (*.nii.gz *.nii)"
         )
+        file_path = nifti_save_path(file_path, self)
         if not file_path:
             return
+
+        tractogram_data = self.tractogram_data
+        if not tractogram_data:
+            return
+        visible_snapshot = set(self.visible_indices)
 
         self.vtk_panel.update_status("Computing density map...")
         self.vtk_panel.update_progress_bar(0, 0, visible=True)
         QApplication.processEvents()
 
         try:
-            # Compute Density
-            # Retrieve only visible streamlines
-            if points is None:
-                points = visible_points()
-                if points is None:
-                    raise ValueError("No valid streamlines found in current view.")
+            def _compute_and_save(is_cancelled):
+                nifti_img, _ = density_image_from_streamlines(
+                    tractogram_data,
+                    reference_grid,
+                    visible_snapshot,
+                    cancel_check=is_cancelled,
+                )
+                if is_cancelled():
+                    return False
+                transactional_save(file_path, lambda path: nib.save(nifti_img, path))
+                return True
 
-            nifti_img, _ = density_image(points, reference_grid)
-            transactional_save(file_path, lambda path: nib.save(nifti_img, path))
-
-            self.vtk_panel.update_status(
-                f"Saved density map: {os.path.basename(file_path)}"
+            saved = run_bundle_calculation(
+                self,
+                "Computing density map...",
+                "_tdi_thread",
+                _compute_and_save,
+                cancellable=True,
             )
+            if saved:
+                self.vtk_panel.update_status(
+                    f"Saved density map: {os.path.basename(file_path)}"
+                )
+            else:
+                self.vtk_panel.update_status("Density map cancelled.")
 
-        except (OSError, ValueError, TypeError) as e:
+        except DensityCalculationCancelled:
+            self.vtk_panel.update_status("Density map cancelled.")
+        except (OSError, ValueError, TypeError, MemoryError) as e:
             logger.error(f"Error saving density map: {e}", exc_info=True)
             QMessageBox.critical(self, "Error", f"Could not save density map:\n{e}")
             self.vtk_panel.update_status("Error saving density map.")
@@ -1496,27 +1768,81 @@ class MainWindow(QMainWindow):
             getattr(self, "image_loader_manager", None) or ImageLoaderManager(self)
         ).trigger_load_roi()
 
+    def _confirm_clear_all_rois(self) -> bool:
+        count = len(self.roi_layers)
+        if not count:
+            return False
+        choice = QMessageBox.question(
+            self,
+            "Confirm Clear All ROIs",
+            f"Remove all {count} ROI layer{'s' if count != 1 else ''}?\n"
+            "This action cannot be undone and clears ROI undo history.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return choice == QMessageBox.StandardButton.Yes
+
+    def _confirm_clear_all_data(self) -> bool:
+        items = []
+        if self.tractogram_data is not None:
+            items.append("tractogram")
+        if self.anatomical_image_data is not None:
+            items.append("anatomical image")
+        if self.roi_layers:
+            n_rois = len(self.roi_layers)
+            items.append(f"{n_rois} ROI{'s' if n_rois != 1 else ''}")
+        if self.mesh_layers:
+            n_meshes = len(self.mesh_layers)
+            items.append(f"{n_meshes} mesh{'es' if n_meshes != 1 else ''}")
+        if self.standalone_polylines:
+            n_lines = len(self.standalone_polylines)
+            items.append(f"{n_lines} polyline{'s' if n_lines != 1 else ''}")
+        if self.parcellation_data is not None:
+            items.append("parcellation")
+        if self.odf_data is not None:
+            items.append("ODF data")
+        summary = ", ".join(items) if items else "all loaded data"
+        choice = QMessageBox.question(
+            self,
+            "Confirm Clear All",
+            f"Clear {summary} and reset undo history?\n"
+            "This action cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return choice == QMessageBox.StandardButton.Yes
+
     @pyqtSlot()
-    def _trigger_clear_all_rois(self, notify: bool = True) -> None:
+    def _trigger_clear_all_rois(
+        self, notify: bool = True, confirm: bool = False
+    ) -> None:
         """Clears all loaded ROI image layers. Delegates to ImageLoaderManager."""
+        if self._session_busy or self._shutdown_requested:
+            return
+        if confirm and not self._confirm_clear_all_rois():
+            return
+        if self._session_busy or self._shutdown_requested:
+            return
         (
             getattr(self, "image_loader_manager", None) or ImageLoaderManager(self)
         ).clear_all_rois(notify=notify)
 
     @pyqtSlot()
     @batch_render(lambda self: self.vtk_panel)
-    def _trigger_clear_all_data(self) -> None:
-        """Clears all loaded data (streamlines, anatomical image, ROIs, parcellation) without confirmation."""
-        if self._session_busy or self._mesh_commit_active:
+    def _trigger_clear_all_data(self, confirm: bool = False) -> None:
+        """Clears all loaded data (streamlines, anatomical image, ROIs, parcellation)."""
+        if (
+            self._session_busy
+            or self._mesh_commit_active
+            or self._shutdown_requested
+        ):
             return
-        self.mesh_polyline_manager.cancel_io(all_targets=True)
-        self.unified_undo_stack.clear()
-        self.unified_redo_stack.clear()
         has_data = (
             self.tractogram_data is not None
             or self.anatomical_image_data is not None
             or bool(self.roi_layers)
             or self.parcellation_data is not None
+            or self.odf_data is not None
             or bool(self.mesh_layers)
             or bool(self.standalone_polylines)
             or self._mesh_loader_thread is not None
@@ -1526,6 +1852,21 @@ class MainWindow(QMainWindow):
         if not has_data:
             self._update_action_states()
             return
+        if confirm and not self._confirm_clear_all_data():
+            return
+        if (
+            self._session_busy
+            or self._mesh_commit_active
+            or self._shutdown_requested
+        ):
+            return
+        self._clear_pending_drops()
+        hover = getattr(self, "scene_hover_controller", None)
+        if hover is not None:
+            hover.clear_all(render=False)
+        self.mesh_polyline_manager.cancel_io(all_targets=True)
+        self.unified_undo_stack.clear()
+        self.unified_redo_stack.clear()
 
         if self.mesh_layers or self._mesh_loader_thread is not None:
             self.mesh_manager.clear()
@@ -1543,12 +1884,18 @@ class MainWindow(QMainWindow):
         if self.parcellation_data is not None:
             self._clear_parcellation()
 
+        if self.odf_data is not None:
+            self._remove_odf_data()
+
         # Clear Image (if not already cleared by _close_bundle or if no bundle was loaded)
         if self.anatomical_image_data is not None:
             self._trigger_clear_anatomical_image()
 
         # Reset all drawing modes to prevent stuck state after clearing
         self._reset_all_drawing_modes()
+
+        self.session_path = None
+        self._mark_clean()
 
         # Final UI update
         self._update_data_panel_display()
@@ -1634,45 +1981,107 @@ class MainWindow(QMainWindow):
         """Delegates to ScalarManager."""
         self.scalar_manager.on_ras_coordinate_entered()
 
+    def request_update_restart(self, handoff_spec: Any) -> bool:
+        """Request a clean shutdown followed by launching a verified update helper."""
+        if getattr(self, "_session_busy", False):
+            if self.vtk_panel:
+                self.vtk_panel.update_status(
+                    "Wait for the active session operation to finish before updating."
+                )
+            return False
+        self._pending_update_handoff = handoff_spec
+        self.close()
+        if not self._shutdown_requested:
+            self._pending_update_handoff = None
+            return False
+        return True
+
+    def _launch_pending_update_handoff(self, handoff_spec: Any) -> None:
+        """Spawn the detached update helper immediately before process exit."""
+        from . import __version__
+        from .updater.handoff import launch_detached
+        from .updater.models import UpdateStatusRecord
+        from .updater.staging import utc_now_iso, write_status_record
+
+        try:
+            pid = launch_detached(handoff_spec)
+            logger.info("Launched detached update helper (PID %s).", pid)
+        except OSError as exc:
+            logger.error("Failed to launch update helper: %s", exc)
+            try:
+                write_status_record(
+                    handoff_spec.status_path,
+                    UpdateStatusRecord(
+                        status="failed",
+                        from_version=__version__,
+                        to_version=handoff_spec.target_version,
+                        kind=handoff_spec.kind.value,
+                        timestamp_utc=utc_now_iso(),
+                        message=f"Could not start update helper: {exc}",
+                        log_path=str(handoff_spec.log_path or ""),
+                        asset_path=str(handoff_spec.staged_asset),
+                        consumed=False,
+                    ),
+                )
+            except OSError:
+                logger.debug("Could not persist update handoff failure status.")
+
     # Window Close Event
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Handles the main window close event, prompting if data is loaded."""
+        """Handles the main window close event, prompting on unsaved changes."""
         if getattr(self, "_session_busy", False):
             event.ignore()
             return
         logger.info("Close event received.")
-        # Explicitly check for None to avoid ValueError with numpy arrays
-        data_loaded = (self.tractogram_data is not None) or (
-            self.anatomical_image_data is not None
-        ) or bool(self.mesh_layers) or bool(self.standalone_polylines)
-        prompt_message = "Data is currently loaded.\nAre you sure you want to quit?"
-
+        is_dirty = bool(getattr(self, "_dirty", False))
         should_exit = False
 
         if self._shutdown_requested:
             should_exit = True
-        elif data_loaded:
-            # Custom message box to enforce "Yes" on the Left and "No" on the Right
+        elif is_dirty:
             msg_box = QMessageBox(self)
-            msg_box.setWindowTitle("Confirm Quit")
-            msg_box.setText(prompt_message)
-            msg_box.setIcon(QMessageBox.Icon.Question)
+            msg_box.setWindowTitle("Unsaved Changes")
+            msg_box.setText(
+                "You have unsaved changes in the current workspace.\n"
+                "Save the session before quitting?"
+            )
+            msg_box.setIcon(QMessageBox.Icon.Warning)
+            msg_box.setStandardButtons(
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel
+            )
+            save_btn = msg_box.button(QMessageBox.StandardButton.Save)
+            if save_btn is not None:
+                save_btn.setText("Save Session")
+            discard_btn = msg_box.button(QMessageBox.StandardButton.Discard)
+            if discard_btn is not None:
+                discard_btn.setText("Discard && Quit")
+            msg_box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            msg_box.setEscapeButton(QMessageBox.StandardButton.Cancel)
+            choice = msg_box.exec()
 
-            # Use ActionRole to prevent platform-specific reordering
-            yes_btn = msg_box.addButton("Yes", QMessageBox.ButtonRole.ActionRole)
-            no_btn = msg_box.addButton("No", QMessageBox.ButtonRole.ActionRole)
+            if choice == QMessageBox.StandardButton.Save:
+                from .logic.session_manager import SessionManager
 
-            msg_box.setDefaultButton(no_btn)
-            msg_box.exec()
-
-            if msg_box.clickedButton() == yes_btn:
-                logger.info("User confirmed quit. Cleaning up...")
+                if SessionManager(self).save(
+                    quick=bool(getattr(self, "session_path", None))
+                ):
+                    logger.info("Session saved on quit. Cleaning up...")
+                    should_exit = True
+                else:
+                    logger.info("Session save cancelled; aborting quit.")
+                    self._pending_update_handoff = None
+                    event.ignore()
+            elif choice == QMessageBox.StandardButton.Discard:
+                logger.info("User discarded unsaved changes. Cleaning up...")
                 should_exit = True
             else:
                 logger.info("User cancelled quit.")
+                self._pending_update_handoff = None
                 event.ignore()
         else:
-            logger.info("No data loaded. Cleaning up...")
+            logger.info("No unsaved changes. Cleaning up...")
             should_exit = True
 
         if should_exit:
@@ -1680,7 +2089,11 @@ class MainWindow(QMainWindow):
             self.update_notifier.close()
             self.appimage_integration.close()
             workers_stopped = self._cancel_background_workers(wait_ms=0)
-            if not workers_stopped or self.appimage_integration.working:
+            if (
+                not workers_stopped
+                or self.appimage_integration.working
+                or self.update_notifier.working
+            ):
                 event.ignore()
                 if self.vtk_panel:
                     self.vtk_panel.update_status(
@@ -1691,6 +2104,10 @@ class MainWindow(QMainWindow):
             self._cleanup_resources()
             self._cleanup_vtk()
             event.accept()
+            pending_handoff = self._pending_update_handoff
+            if pending_handoff is not None:
+                self._pending_update_handoff = None
+                self._launch_pending_update_handoff(pending_handoff)
 
         # On Linux and macOS, force immediate exit to prevent VTK/Qt cleanup
         # conflicts that cause segmentation faults during Py_FinalizeEx.
@@ -1714,6 +2131,9 @@ class MainWindow(QMainWindow):
         self.update_notifier.close()
         self.appimage_integration.close()
         self._cancel_background_workers(wait_ms=0)
+        hover = getattr(self, "scene_hover_controller", None)
+        if hover is not None:
+            hover.close()
         self.mesh_polyline_manager.close()
         self.surface_mapping_manager.close()
         self.mesh_manager.close_textures()
@@ -1741,10 +2161,22 @@ class MainWindow(QMainWindow):
         # Close TRX memmap file reference (releases temp directory)
         self._close_trx_file()
         file_io._release_deferred_trx_owners(self)
+        self._pending_drop_bundle = None
+        self._pending_drop_meshes.clear()
+        self._pending_drop_polylines.clear()
         self._background_workers.clear()
         self._loader_thread = None
         self._image_loader_thread = None
         self._medoid_thread = None
+        self._tdi_thread = None
+        self._crop_thread = None
+        self._roi_intersection_thread = None
+        self._odf_load_worker = None
+        self._sample_map_worker = None
+        self._cortical_overlay_worker = None
+        self._connectome_worker = None
+        self._length_worker = None
+        self._polygon_thread = None
 
         # Clear large data arrays to help garbage collection
         self.tractogram_data = None
@@ -1762,11 +2194,20 @@ class MainWindow(QMainWindow):
             "_loader_thread",
             "_image_loader_thread",
             "_medoid_thread",
+            "_tdi_thread",
+            "_crop_thread",
+            "_roi_intersection_thread",
+            "_odf_load_worker",
+            "_sample_map_worker",
+            "_cortical_overlay_worker",
+            "_connectome_worker",
+            "_length_worker",
             "_mesh_loader_thread",
             "_mesh_texture_thread",
             "_mesh_overlay_thread",
             "_polyline_io_thread",
             "_polyline_preview_thread",
+            "_polygon_thread",
         ):
             worker = getattr(self, attr, None)
             if worker is not None and worker not in workers:
@@ -1826,20 +2267,333 @@ class MainWindow(QMainWindow):
         if self.vtk_panel:
             self.vtk_panel.update_status(f"ROI Auto-fill {status}")
 
+    @pyqtSlot(bool)
+    def _toggle_hover_info_3d(self, checked: bool) -> None:
+        """Toggles 3D hover info tooltips and hover highlights."""
+        self.hover_info_3d_enabled = bool(checked)
+        self.scene_hover_controller.set_enabled(self.hover_info_3d_enabled)
+        self._save_settings()
+        status = "Enabled" if self.hover_info_3d_enabled else "Disabled"
+        if self.vtk_panel:
+            self.vtk_panel.update_status(f"3D Hover Info {status}")
+
     def _load_settings(self) -> None:
         """Loads persistent application settings."""
         # Load Auto-fill setting (default False)
         self.auto_fill_voxels = self.settings.value(
             "drawing/auto_fill", False, type=bool
         )
+        self.hover_info_3d_enabled = self.settings.value(
+            HOVER_INFO_SETTINGS_KEY, True, type=bool
+        )
+        hover = getattr(self, "scene_hover_controller", None)
+        if hover is not None:
+            hover.set_enabled(self.hover_info_3d_enabled)
 
         # Sync UI action if it exists
         if self.auto_fill_action is not None:
             self.auto_fill_action.setChecked(self.auto_fill_voxels)
+        hover_action = getattr(self, "hover_info_action", None)
+        if hover_action is not None:
+            hover_action.setChecked(self.hover_info_3d_enabled)
+
+        stored_recent = self.settings.value(RECENT_FILES_SETTINGS_KEY, [])
+        if isinstance(stored_recent, str):
+            stored_recent = [stored_recent] if stored_recent else []
+        elif isinstance(stored_recent, (list, tuple)):
+            stored_recent = list(stored_recent)
+        else:
+            stored_recent = []
+        self.recent_files = normalize_recent_paths(
+            stored_recent, limit=MAX_RECENT_FILES
+        )
+        self.actions_manager.update_recent_files_menu()
 
     def _save_settings(self) -> None:
         """Saves persistent application settings."""
         self.settings.setValue("drawing/auto_fill", self.auto_fill_voxels)
+        self.settings.setValue(
+            HOVER_INFO_SETTINGS_KEY, getattr(self, "hover_info_3d_enabled", True)
+        )
+
+    def _save_recent_files(self) -> None:
+        self.settings.setValue(RECENT_FILES_SETTINGS_KEY, list(self.recent_files))
+        self.actions_manager.update_recent_files_menu()
+
+    def _add_recent_file(self, path: Optional[str]) -> None:
+        if not path:
+            return
+        updated = add_recent_path(self.recent_files, path, limit=MAX_RECENT_FILES)
+        if updated != self.recent_files:
+            self.recent_files = updated
+            self._save_recent_files()
+
+    def _remove_recent_file(self, path: str) -> None:
+        target = os.path.normcase(os.path.abspath(path))
+        updated = [
+            item
+            for item in self.recent_files
+            if os.path.normcase(os.path.abspath(item)) != target
+        ]
+        if updated != self.recent_files:
+            self.recent_files = updated
+            self._save_recent_files()
+
+    @pyqtSlot()
+    def _clear_recent_files(self) -> None:
+        if self.recent_files:
+            self.recent_files = []
+            self._save_recent_files()
+
+    def _clear_pending_drops(self) -> None:
+        self._pending_drop_bundle = None
+        self._pending_drop_meshes.clear()
+        self._pending_drop_polylines.clear()
+
+    def _can_accept_file_drop(self) -> bool:
+        if (
+            self._session_busy
+            or self._shutdown_requested
+            or self._mesh_commit_active
+            or self._mesh_loader_thread is not None
+            or self._loader_thread is not None
+            or self._image_loader_thread is not None
+            or getattr(self, "_polyline_io_thread", None) is not None
+            or bool(getattr(self, "_background_workers", None))
+            or getattr(self, "_pending_drop_bundle", None) is not None
+            or bool(getattr(self, "_pending_drop_meshes", None))
+            or bool(getattr(self, "_pending_drop_polylines", None))
+        ):
+            return False
+        mesh_manager = getattr(self, "mesh_manager", None)
+        if getattr(mesh_manager, "_loading_selected", False) or getattr(
+            mesh_manager, "texture_busy", False
+        ):
+            return False
+        if getattr(self.mesh_polyline_manager, "active", False) or getattr(
+            self.mesh_polyline_manager, "io_busy", False
+        ):
+            return False
+        vtk_panel = getattr(self, "vtk_panel", None)
+        if getattr(vtk_panel, "is_drawing_active", False):
+            return False
+        return True
+
+    def _open_recent_file(self, path: str) -> None:
+        if not self._can_accept_file_drop():
+            if self.vtk_panel:
+                self.vtk_panel.update_status(
+                    "Wait for the current operation to finish before opening a file."
+                )
+            return
+        if not os.path.isfile(path):
+            QMessageBox.warning(
+                self,
+                "Recent File Not Found",
+                f"The file no longer exists and will be removed from Recent:\n{path}",
+            )
+            self._remove_recent_file(path)
+            return
+        self._handle_dropped_paths([path])
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        mime = event.mimeData()
+        if (
+            self._can_accept_file_drop()
+            and mime is not None
+            and mime.hasUrls()
+            and any(
+                url.isLocalFile() and is_supported_drop_path(url.toLocalFile())
+                for url in mime.urls()
+            )
+        ):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        mime = event.mimeData()
+        if not self._can_accept_file_drop() or mime is None or not mime.hasUrls():
+            event.ignore()
+            return
+        paths = [
+            url.toLocalFile()
+            for url in mime.urls()
+            if url.isLocalFile() and url.toLocalFile()
+        ]
+        if not paths:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        QTimer.singleShot(
+            0, lambda dropped=paths: self._handle_dropped_paths(dropped)
+        )
+
+    def _prompt_nifti_drop_role(self, paths: List[str]) -> Optional[str]:
+        options = ["Load as ROI Overlay"]
+        if len(paths) == 1:
+            options.extend(["Replace Anatomical Image", "Load as Parcellation"])
+        label = (
+            f"An anatomical image is already loaded.\nHow should "
+            f"'{os.path.basename(paths[0])}' be loaded?"
+            if len(paths) == 1
+            else f"An anatomical image is already loaded.\nLoad {len(paths)} NIfTI files as ROI overlays?"
+        )
+        if len(options) == 1:
+            choice = QMessageBox.question(
+                self,
+                "Load Dropped NIfTI Files",
+                label,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            return "roi" if choice == QMessageBox.StandardButton.Yes else None
+        chosen, ok = QInputDialog.getItem(
+            self, "Load NIfTI File", label, options, 0, False
+        )
+        if not ok:
+            return None
+        if chosen == "Replace Anatomical Image":
+            return "image"
+        if chosen == "Load as Parcellation":
+            return "parcellation"
+        return "roi"
+
+    def _handle_dropped_paths(self, paths: List[str]) -> None:
+        if not self._can_accept_file_drop():
+            return
+        dropped = classify_dropped_paths(paths, check_exists=True)
+        if not dropped.has_supported:
+            if self.vtk_panel:
+                self.vtk_panel.update_status("No supported TractEdit files dropped.")
+            return
+
+        if dropped.sessions:
+            if dropped.supported_count > 1:
+                QMessageBox.warning(
+                    self,
+                    "Open Session",
+                    "Drop a saved .tractedit-session archive on its own, "
+                    "without additional files.",
+                )
+                return
+            self._open_session(dropped.sessions[0])
+            return
+
+        anat_path: Optional[str] = None
+        roi_paths: List[str] = []
+        parcellation_path: Optional[str] = None
+        if dropped.nifti:
+            if self.anatomical_image_data is None:
+                anat_path = dropped.nifti[0]
+                roi_paths = dropped.nifti[1:]
+            else:
+                role = self._prompt_nifti_drop_role(dropped.nifti)
+                if not self._can_accept_file_drop():
+                    return
+                if role == "image":
+                    anat_path = dropped.nifti[0]
+                elif role == "parcellation":
+                    parcellation_path = dropped.nifti[0]
+                elif role == "roi":
+                    roi_paths = dropped.nifti
+
+        bundle_path: Optional[str] = None
+        if dropped.bundles:
+            bundle_path = dropped.bundles[0]
+            if len(dropped.bundles) > 1 and self.vtk_panel:
+                self.vtk_panel.update_status(
+                    f"Loading first dropped tractogram: {os.path.basename(bundle_path)}"
+                )
+
+        if dropped.meshes:
+            self._pending_drop_meshes.extend(dropped.meshes)
+        if dropped.polylines:
+            self._pending_drop_polylines.extend(dropped.polylines)
+
+        if anat_path is not None:
+            remember_input_directory(self.settings, anat_path)
+            if self.anatomical_image_data is not None:
+                self.image_loader_manager.load_anatomical_file(
+                    anat_path, initial_load=False
+                )
+                if bundle_path is not None:
+                    self._pending_drop_bundle = bundle_path
+            else:
+                self._load_initial_anat_threaded(
+                    anat_path, bundle_path=bundle_path, roi_paths=roi_paths or None
+                )
+        else:
+            if parcellation_path is not None:
+                remember_input_directory(self.settings, parcellation_path)
+                self.connectivity_manager.load_parcellation(parcellation_path)
+            if roi_paths:
+                remember_input_directory(self.settings, roi_paths[0])
+                added = self.image_loader_manager.load_roi_files(roi_paths)
+                if added and getattr(self, "session_path", None):
+                    self._mark_dirty()
+                self._update_bundle_info_display()
+                self._update_data_panel_display()
+            if bundle_path is not None:
+                remember_input_directory(self.settings, bundle_path)
+                file_io.load_streamlines_file(self, file_path=bundle_path)
+
+        if (
+            self._pending_drop_bundle is not None
+            or self._pending_drop_meshes
+            or self._pending_drop_polylines
+        ):
+            self._schedule_pending_drops()
+
+    def _schedule_pending_drops(self) -> None:
+        QTimer.singleShot(50, self._drain_pending_drops)
+
+    def _drain_pending_drops(self) -> None:
+        if self._shutdown_requested or self._session_busy:
+            self._clear_pending_drops()
+            return
+        if (
+            self._pending_drop_bundle is None
+            and not self._pending_drop_meshes
+            and not self._pending_drop_polylines
+        ):
+            return
+        mesh_manager = getattr(self, "mesh_manager", None)
+        polyline_manager = getattr(self, "mesh_polyline_manager", None)
+        if (
+            self._image_loader_thread is not None
+            or self._loader_thread is not None
+            or self._mesh_loader_thread is not None
+            or self._polyline_io_thread is not None
+            or getattr(self, "_mesh_commit_active", False)
+            or getattr(mesh_manager, "_loading_selected", False)
+            or getattr(polyline_manager, "active", False)
+            or getattr(polyline_manager, "io_busy", False)
+            or QApplication.activeModalWidget() is not None
+        ):
+            self._schedule_pending_drops()
+            return
+        if self._pending_drop_bundle is not None:
+            bundle_path = self._pending_drop_bundle
+            self._pending_drop_bundle = None
+            remember_input_directory(self.settings, bundle_path)
+            file_io.load_streamlines_file(self, file_path=bundle_path)
+            if self._pending_drop_meshes or self._pending_drop_polylines:
+                self._schedule_pending_drops()
+            return
+        if self._pending_drop_meshes:
+            meshes = list(self._pending_drop_meshes)
+            self._pending_drop_meshes.clear()
+            remember_input_directory(self.settings, meshes[0])
+            self.mesh_manager._load_selected(iter(meshes), None)
+            if self._pending_drop_polylines:
+                self._schedule_pending_drops()
+            return
+        if self._pending_drop_polylines:
+            polylines = list(self._pending_drop_polylines)
+            self._pending_drop_polylines.clear()
+            remember_input_directory(self.settings, polylines[0])
+            self.mesh_polyline_manager.import_paths(polylines)
 
     # Help-About dialog
     @pyqtSlot()
@@ -1867,9 +2621,18 @@ class MainWindow(QMainWindow):
         from tractedit_pkg import __version__ as _app_version
 
         about_text = f"""<b>TractEdit version {_app_version}</b><br><br>
-        Author: Marco Tagliaferri, PhD Candidate in Neuroscience<br>
-        Center for Mind/Brain Sciences (CIMeC)
+        Author: Marco Tagliaferri, PhD in Neuroscience<br>
+        Center for Mind/Brain Sciences (CIMeC)<br>
         University of Trento, Italy
+        <br><br>
+        Website &amp; Documentation:
+        <a href="https://tractedit.org">tractedit.org</a><br>
+        Paper &amp; Citation:
+        <a href="https://doi.org/10.1088/1741-2552/ae9346">Journal of Neural Engineering (DOI)</a>
+        &middot;
+        <a href="https://tractedit.org/about/#citation">Cite / Zotero (RIS)</a><br>
+        Source Code:
+        <a href="https://github.com/marcotag93/TractEdit">github.com/marcotag93/TractEdit</a>
         <br><br>
         Contacts:<br>
         marco.tagliaferri@unitn.it<br>
@@ -1881,6 +2644,8 @@ class MainWindow(QMainWindow):
         <br><br>
         Licensed under the MIT License.
         """
+        msg_box.setTextFormat(Qt.TextFormat.RichText)
+        msg_box.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         msg_box.setText(about_text)
         msg_box.setStandardButtons(QMessageBox.StandardButton.Ok)
         msg_box.exec()

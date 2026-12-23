@@ -151,6 +151,10 @@ class DrawingModesManager:
         # Set as current drawing target
         mw.current_drawing_roi = roi_name
 
+        mark_dirty = getattr(mw, "_mark_dirty", None)
+        if callable(mark_dirty):
+            mark_dirty()
+
         # Update UI
         mw._update_action_states()
         mw._update_bundle_info_display()
@@ -250,6 +254,25 @@ class DrawingModesManager:
         getattr(mw, f"{key}_mode_button").setStyleSheet(self._get_button_style_default())
         if key == "sphere" and hasattr(mw, "sphere_radius_container"):
             mw.sphere_radius_container.setVisible(False)
+
+    def handle_escape(self) -> None:
+        polylines = getattr(self.mw, "mesh_polyline_manager", None)
+        polygon = getattr(polylines, "_polygon", None)
+        if (
+            getattr(polygon, "busy", False)
+            and getattr(polygon, "_active_job", None) is not None
+        ):
+            polygon._active_job.cancel()
+            return
+        if getattr(polylines, "active", False):
+            polylines.cancel()
+            return
+        for key in _MODE_SPECS:
+            action = getattr(self.mw, f"{key}_mode_action")
+            if action.isChecked():
+                action.trigger()
+                return
+        self.mw.state_manager.hide_sphere()
 
     def reset_all_drawing_modes(self) -> None:
         """Resets all drawing modes to inactive state."""

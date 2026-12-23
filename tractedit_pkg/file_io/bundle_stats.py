@@ -4,11 +4,24 @@ import nibabel as nib
 import logging
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QProgressDialog
-from ..workers import CancellableWorkerThread
+from ..workers import CancellableWorkerThread, run_bundle_calculation
 from typing import Any, Callable, List, Optional
 from tractedit_pkg._numba_aot import (
     resample_streamline as _resample_streamline_numba,
     compute_centroid as _compute_centroid_numba,
+)
+from .bundle_math import (
+    MEDOID_SAMPLING_THRESHOLD,
+    MEDOID_SAMPLE_SIZE,
+    _MEDOID_DISTANCE_BATCH,
+    _MEDOID_MAX_STREAMLINES,
+    CENTROID_MAX_STREAMLINES,
+    _legacy_medoid_sample_indices,
+    _historical_mdf_distance,
+    _historical_mdf_row_total,
+    _refine_historical_medoid_candidates,
+    _compute_medoid_totals,
+    _compute_centroid_math,
 )
 from .bundle_gui import _validate_save_prerequisites
 from .tractogram import (
@@ -21,164 +34,6 @@ from .anatomical import _status_updater
 from .. import file_io
 
 logger = logging.getLogger(__name__)
-
-
-MEDOID_SAMPLING_THRESHOLD = 20000  # Exact medoid up to this count; above uses sampling
-MEDOID_SAMPLE_SIZE = 2000  # Samples for approximate medoid (higher = more accurate)
-
-# Batch size for distance computation — controls cancellation granularity.
-# Each batch is dispatched in parallel, then cancellation is checked.
-_MEDOID_DISTANCE_BATCH = 5000
-
-# Centroid safety limit — centroid is O(N) but runs synchronously on the main
-# thread.  The resampled array is (N, 100, 3) float64 ≈ 2.3 KB per streamline;
-# at 500k that's ~1.1 GB.
-CENTROID_MAX_STREAMLINES = 500_000
-
-
-def _legacy_medoid_sample_indices(count: int, sample_size: int) -> np.ndarray:
-    """Return the historical seeded sample without mutating global RNG state."""
-    random_state = np.random.RandomState(42)
-    return random_state.choice(count, sample_size, replace=False).astype(np.int64)
-
-
-def _historical_mdf_distance(
-    resampled: np.ndarray, first: int, second: int
-) -> float:
-    """Replay the former row kernel's arithmetic for one pair."""
-    points = resampled.shape[1]
-    direct = 0.0
-    for point in range(points):
-        dx = resampled[first, point, 0] - resampled[second, point, 0]
-        dy = resampled[first, point, 1] - resampled[second, point, 1]
-        dz = resampled[first, point, 2] - resampled[second, point, 2]
-        direct += np.sqrt(dx * dx + dy * dy + dz * dz)
-    direct /= points
-    flipped = 0.0
-    for point in range(points):
-        other = points - 1 - point
-        dx = resampled[first, point, 0] - resampled[second, other, 0]
-        dy = resampled[first, point, 1] - resampled[second, other, 1]
-        dz = resampled[first, point, 2] - resampled[second, other, 2]
-        flipped += np.sqrt(dx * dx + dy * dy + dz * dz)
-    flipped /= points
-    return direct if direct < flipped else flipped
-
-
-def _historical_mdf_row_total(
-    resampled: np.ndarray, row_index: int, sample_indices: Optional[np.ndarray]
-) -> float:
-    """Use one bounded row and NumPy's historical row reduction."""
-    columns = range(len(resampled)) if sample_indices is None else sample_indices
-    row = np.zeros(len(columns), dtype=np.float64)
-    for column_index, other in enumerate(columns):
-        other = int(other)
-        if row_index == other:
-            continue
-        first, second = (
-            (min(row_index, other), max(row_index, other))
-            if sample_indices is None
-            else (row_index, other)
-        )
-        row[column_index] = _historical_mdf_distance(resampled, first, second)
-    return float(np.sum(row))
-
-
-def _refine_historical_medoid_candidates(
-    resampled: np.ndarray,
-    totals: np.ndarray,
-    sample_indices: Optional[np.ndarray],
-    batch_size: int,
-    cancel_check: Optional[Callable[[], bool]],
-) -> Optional[np.ndarray]:
-    """Re-evaluate every row whose summation error could change the winner."""
-    if not len(totals) or not np.all(np.isfinite(totals)):
-        return totals
-    maximum = float(np.max(np.abs(totals)))
-    if maximum == 0:
-        return totals
-
-    # Both reductions sum nonnegative, identical pair distances. Gamma bounds
-    # each positive floating sum; the factor four covers both summation trees
-    # and the final merge of at most eight private worker arrays.
-    terms = (len(resampled) if sample_indices is None else len(sample_indices))
-    batches = (len(resampled) + batch_size - 1) // batch_size
-    additions = terms + batches + resampled.shape[1] + 40
-    unit_roundoff = np.finfo(np.float64).eps / 2
-    gamma = additions * unit_roundoff / (1 - additions * unit_roundoff)
-    radius = (4 * gamma + 16 * unit_roundoff) * maximum
-    candidates = np.flatnonzero(totals <= float(np.min(totals)) + 2 * radius)
-    if len(candidates) == 1:
-        return totals
-    run_start = None
-    refined_runs = {}
-    if len(candidates) > 16:
-        # Consecutive bit-identical streamlines have identical historical
-        # distance rows: every other index is on the same side of the run,
-        # and all within-run distances are zero. Reuse that exact row sum.
-        run_start = np.empty(len(resampled), dtype=np.int64)
-        first = 0
-        for index in range(len(resampled)):
-            if index and not np.array_equal(
-                resampled[index], resampled[index - 1]
-            ):
-                first = index
-            run_start[index] = first
-    for index in candidates:
-        if cancel_check is not None and cancel_check():
-            return None
-        representative = int(run_start[index]) if run_start is not None else int(index)
-        if representative not in refined_runs:
-            refined_runs[representative] = _historical_mdf_row_total(
-                resampled, representative, sample_indices
-            )
-        totals[index] = refined_runs[representative]
-    return totals
-
-
-def _compute_medoid_totals(
-    resampled: np.ndarray,
-    sample_indices: Optional[np.ndarray] = None,
-    batch_size: int = _MEDOID_DISTANCE_BATCH,
-    cancel_check: Optional[Callable[[], bool]] = None,
-    progress_callback: Optional[Callable[[int, int], None]] = None,
-) -> Optional[np.ndarray]:
-    """Compute exact or sampled MDF row totals with bounded working memory."""
-    from tractedit_pkg._numba_aot import compute_sampled_mdf_totals_chunk
-    from tractedit_pkg._numba_aot._parallel_wrappers import (
-        accumulate_mdf_totals_range,
-        parallel_chunks_range,
-    )
-
-    resampled = np.ascontiguousarray(resampled, dtype=np.float64)
-    count = len(resampled)
-    totals = np.zeros(count, dtype=np.float64)
-    if batch_size < 1:
-        raise ValueError("Medoid batch size must be positive.")
-
-    if sample_indices is not None:
-        sample_indices = np.ascontiguousarray(sample_indices, dtype=np.int64)
-
-    for batch_start in range(0, count, batch_size):
-        if cancel_check is not None and cancel_check():
-            return None
-        batch_end = min(batch_start + batch_size, count)
-        if progress_callback is not None:
-            progress_callback(batch_start, count)
-        if sample_indices is None:
-            totals += accumulate_mdf_totals_range(resampled, batch_start, batch_end)
-        else:
-            parallel_chunks_range(
-                compute_sampled_mdf_totals_chunk,
-                batch_start,
-                batch_end,
-                resampled,
-                sample_indices,
-                totals,
-            )
-    return file_io._refine_historical_medoid_candidates(
-        resampled, totals, sample_indices, batch_size, cancel_check
-    )
 
 
 class MedoidCalculationThread(CancellableWorkerThread):
@@ -282,29 +137,6 @@ class MedoidCalculationThread(CancellableWorkerThread):
             self._publish_error(str(e))
 
 
-def _compute_centroid_math(
-    streamlines: List[np.ndarray], nb_points: int = 100
-) -> np.ndarray:
-    """
-    Computes the mean streamline (centroid) using Numba-optimized functions.
-    Handles orientation flipping to ensure streamlines align before averaging.
-    """
-    if not streamlines:
-        return None
-
-    # Resample all streamlines
-    resampled = np.array(
-        [
-            _resample_streamline_numba(s.astype(np.float64), nb_points)
-            for s in streamlines
-        ],
-        dtype=np.float64,
-    )
-
-    # Compute centroid using Numba
-    return _compute_centroid_numba(resampled)
-
-
 def _finalize_statistic_save(
     main_window: Any, result_streamline: np.ndarray, method: str
 ) -> None:
@@ -323,7 +155,7 @@ def _finalize_statistic_save(
         )
 
         # Get Save Path
-        original_path = main_window.original_trk_path
+        original_path = main_window.original_trk_path or "tractogram.trk"
         base, ext = os.path.splitext(original_path)
         suggested_name = f"{base}_{method}{ext}"
 
@@ -387,7 +219,8 @@ def calculate_and_save_statistic(main_window: Any, method: str) -> None:
     # Validation
     if not _validate_save_prerequisites(main_window):
         return
-    if not main_window.visible_indices:
+    visible_count = len(main_window.visible_indices)
+    if not visible_count:
         file_io.QMessageBox.warning(
             main_window,
             "Calculation Error",
@@ -395,43 +228,34 @@ def calculate_and_save_statistic(main_window: Any, method: str) -> None:
         )
         return
 
-    # Safety Check for Medoid
-    if method == "medoid" and len(main_window.visible_indices) > 100000:
+    if method == "medoid" and visible_count > _MEDOID_MAX_STREAMLINES:
         file_io.QMessageBox.warning(
             main_window,
-            "Safety Warning",
-            f"Too many streamlines selected ({len(main_window.visible_indices)}).\n"
-            "Medoid calculation is computationally intensive (O(N²)) and would freeze the application.\n"
-            "Please reduce the selection to below 100,000 streamlines.",
+            "Medoid Calculation Limit",
+            f"The current bundle has {visible_count:,} visible streamlines.\n"
+            f"Medoid calculation supports up to {_MEDOID_MAX_STREAMLINES:,} "
+            "visible streamlines. Use filters to reduce the visible set and try again.",
         )
         status_updater("Medoid calculation aborted (too many streamlines).")
         return
 
-    # Safety Check for Centroid
-    if (
-        method == "centroid"
-        and len(main_window.visible_indices) > CENTROID_MAX_STREAMLINES
-    ):
-        file_io.QMessageBox.warning(
-            main_window,
-            "Safety Warning",
-            f"Too many streamlines selected ({len(main_window.visible_indices):,}).\n"
-            f"Centroid calculation runs on the main thread and would freeze\n"
-            f"the application with this many streamlines.\n"
-            f"Please reduce the selection to below {CENTROID_MAX_STREAMLINES:,} streamlines.",
-        )
-        status_updater("Centroid calculation aborted (too many streamlines).")
-        return
-
-    # Extract Visible Data
     tractogram_data = main_window.tractogram_data
-    visible_streamlines = [tractogram_data[i] for i in main_window.visible_indices]
-
     if method == "centroid":
-        status_updater("Calculating centroid (this may take a moment)...")
-        file_io.QApplication.processEvents()
+        status_updater("Calculating centroid...")
+        ids = np.fromiter(main_window.visible_indices, dtype=np.int64,
+                          count=len(main_window.visible_indices))
+
+        def calculate(cancelled):
+            ids.sort()
+            return _compute_centroid_math(tractogram_data, ids=ids, cancelled=cancelled)
+
         try:
-            result_streamline = _compute_centroid_math(visible_streamlines)
+            result_streamline = run_bundle_calculation(
+                main_window, "Calculating centroid...", "_centroid_thread", calculate
+            )
+            if result_streamline is None:
+                status_updater("Centroid calculation cancelled.")
+                return
             _finalize_statistic_save(main_window, result_streamline, method)
         except (ValueError, IndexError, TypeError, MemoryError) as e:
             logger.error(f"Failed to calculate centroid: {e}", exc_info=True)
@@ -441,6 +265,7 @@ def calculate_and_save_statistic(main_window: Any, method: str) -> None:
             status_updater("Error calculating centroid.")
 
     elif method == "medoid":
+        visible_streamlines = [tractogram_data[i] for i in sorted(main_window.visible_indices)]
         # Setup Progress Dialog
         progress = file_io.QProgressDialog("Initializing...", "Cancel", 0, 100, main_window)
         progress.setWindowTitle("TractEdit - Medoid Calculation")

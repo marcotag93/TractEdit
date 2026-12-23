@@ -69,30 +69,40 @@ class MeshLoaderThread(CancellableWorkerThread):
             if self.is_cancelled:
                 return
             self.progress.emit(90, "Preparing surface presentation...")
-            if (
-                "verified_geometry_sha256" in result
-                and result["verified_geometry_sha256"] == result.get("source_sha256")
-            ):
-                from ...session.io import SessionCancelled, source_stamp
-                from ...session.mesh import mesh_attribute_values, mesh_geometry_values
-                from ...session.state import _content_digest
+            if "source_stamp" in result:
+                from ...session.io import SessionCancelled
+                from ...session.state import (
+                    build_source_association,
+                    source_values_from_payload,
+                )
 
                 try:
-                    signature = _content_digest(
-                        [
-                            mesh_geometry_values(result["polydata"]),
-                            result["space_metadata"],
-                            mesh_attribute_values(result["polydata"]),
-                        ],
-                        self._cancelled.is_set,
-                    )
-                    if source_stamp(result["path"]) == result["source_stamp"]:
-                        record = {
+                    values = source_values_from_payload("mesh", result)
+                    precomputed = None
+                    if (
+                        "verified_geometry_sha256" in result
+                        and result["verified_geometry_sha256"]
+                        == result.get("source_sha256")
+                    ) or (
+                        "verified_geometry_sha256" not in result
+                        and "source_sha256" in result
+                    ):
+                        precomputed = {
                             "path": str(Path(result["path"]).resolve(strict=True)),
                             "size": result["source_stamp"][2],
                             "sha256": result["source_sha256"],
                         }
-                        self._source_association = (record, signature)
+                    if (
+                        "verified_geometry_sha256" not in result
+                        or precomputed is not None
+                    ):
+                        self._source_association = build_source_association(
+                            result["path"],
+                            values,
+                            before_stamp=result["source_stamp"],
+                            record=precomputed,
+                            cancelled=self._cancelled.is_set,
+                        )
                 except SessionCancelled:
                     return
                 except Exception:
@@ -205,6 +215,7 @@ class MeshOverlayController:
         dialog = mesh_manager.QProgressDialog(
             f"Preparing {component.replace('_', ' ')}...", "Cancel", 0, 0, manager.mw,
         )
+        dialog.setWindowTitle("TractEdit")
         dialog.setWindowModality(Qt.WindowModality.NonModal)
         dialog.setMinimumDuration(0)
         dialog.setAutoClose(False)
