@@ -190,7 +190,7 @@ Get the desktop app for your system. No Python installation is needed. You can a
     </tr>
     <tr>
       <td width="340" align="center"><a href="https://github.com/marcotag93/TractEdit/releases/download/v3.8.0/TractEdit-3.8.0-macos-arm64.dmg"><img src=".github/assets/download-macos-dmg.svg" width="310" height="34" alt="Download for macOS: DMG (Apple Silicon)"/></a></td>
-      <td width="540">Open the <code>.dmg</code> and copy <code>TractEdit.app</code> to <strong>Applications</strong>.</td>
+      <td width="540">Open the <code>.dmg</code> and copy <code>TractEdit.app</code> to <strong>Applications</strong>, or install via <a href="https://github.com/marcotag93/homebrew-tap">Homebrew</a>: <code>brew install --cask marcotag93/tap/tractedit</code>.</td>
     </tr>
     <tr>
       <td width="340" align="center"><a href="https://github.com/marcotag93/TractEdit/releases/download/v3.8.0/TractEdit-3.8.0-x86_64.AppImage"><img src=".github/assets/download-linux-appimage.svg" width="310" height="34" alt="Download for Linux: AppImage (x86_64)"/></a></td>
